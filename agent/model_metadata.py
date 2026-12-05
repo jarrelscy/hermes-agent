@@ -418,6 +418,11 @@ _CONTAINER_LOCAL_SUFFIXES = (
     ".docker.internal",
     ".containers.internal",
     ".lima.internal",
+    # Home-network DNS: router-assigned names (bigbox.lan), mDNS (.local)
+    # and the RFC 8375 home zone.
+    ".lan",
+    ".local",
+    ".home.arpa",
 )
 
 

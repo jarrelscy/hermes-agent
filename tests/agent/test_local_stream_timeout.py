@@ -138,3 +138,19 @@ class TestIsLocalEndpoint:
     def test_near_but_not_cgnat_is_remote(self, url):
         """Hosts adjacent to but outside 100.64.0.0/10 must not match."""
         assert is_local_endpoint(url) is False
+
+
+class TestLanHostnames:
+    """Home-network DNS suffixes are local machines."""
+
+    @pytest.mark.parametrize("base_url", [
+        "http://mbp5.lan:8000/v1",
+        "http://bigbox.lan:8001/v1",
+        "http://studio.local:1234/v1",
+        "http://box.home.arpa:8000/v1",
+    ])
+    def test_lan_suffixes_are_local(self, base_url):
+        assert is_local_endpoint(base_url) is True
+
+    def test_lookalike_public_domain_is_not_local(self):
+        assert is_local_endpoint("https://api.example-lan.com/v1") is False
