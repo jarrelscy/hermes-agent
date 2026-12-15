@@ -46,6 +46,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -588,6 +589,13 @@ class _CuaDriverSession:
         # `supports_capability` rather than reading directly.
         self._capabilities: Dict[str, set] = {}
         self._capability_version: str = ""
+        # Per-tool input-schema property names from `tools/list`. cua-driver
+        # tool schemas are `additionalProperties: false`, and the argument
+        # surface moves between releases (0.76 dropped `element_index` from
+        # click/press_key/... in favour of `element_token`), so the wrapper
+        # checks a name is accepted before sending it. A tool missing from
+        # the map means "schema unknown" and accepts_arg() says yes.
+        self._tool_params: Dict[str, set] = {}
         # Lifecycle plumbing — see class docstring above.
         self._ready_event = threading.Event()
         self._shutdown_event: Optional[asyncio.Event] = None  # created on bridge loop
@@ -718,6 +726,10 @@ class _CuaDriverSession:
                     }
                 else:
                     self._capabilities[tool_name] = set()
+                schema = getattr(tool, "inputSchema", None)
+                props = schema.get("properties") if isinstance(schema, dict) else None
+                if isinstance(props, dict):
+                    self._tool_params[tool_name] = set(props)
             # capability_version is a top-level sibling of `tools` on the
             # tools/list response. cua-driver-core/src/tool.rs:354 emits
             # it; cua-driver-core/src/protocol.rs:150 leaves it OUT of
@@ -735,9 +747,27 @@ class _CuaDriverSession:
         with self._lock:
             if self._started:
                 return
+            if self._container:
+                self._prepare_container()
             self._bridge.start()
             self._start_lifecycle_locked()
             self._started = True
+
+    def _prepare_container(self) -> None:
+        """Before spawning cua-driver in a webtop container: bring its copy
+        of the driver up to the host's version, and drop XInput2 devices
+        that dead 0.7.x drivers left behind (they break Chrome keyboard
+        input), and make sure the X screen covers the browser window
+        (foreground input only lands on-screen). Best-effort; failures are
+        logged by the pool helpers."""
+        try:
+            from tools import browser_webtop_pool as _pool
+        except Exception as e:  # pragma: no cover - pool module missing
+            logger.debug("webtop pool helpers unavailable: %s", e)
+            return
+        _pool.sync_cua_driver_binary(self._container)
+        _pool.cleanup_stale_cua_input_devices(self._container)
+        _pool.ensure_screen_size(self._container)
 
     def _start_lifecycle_locked(self) -> None:
         """Spawn the lifecycle owner and wait for it to reach ready.
@@ -833,6 +863,12 @@ class _CuaDriverSession:
         if tool is not None:
             return capability in self._capabilities.get(tool, set())
         return any(capability in caps for caps in self._capabilities.values())
+
+    def accepts_arg(self, tool: str, arg: str) -> bool:
+        """True when ``tool``'s input schema lists ``arg`` (or when the
+        schema is unknown, e.g. discovery failed — then keep old behaviour)."""
+        params = self._tool_params.get(tool)
+        return True if params is None else arg in params
 
     def _has_tool(self, name: str) -> bool:
         """Return True when ``tools/list`` advertised a tool by this name.
@@ -1182,6 +1218,22 @@ def _image_from_tool_result(out: Dict[str, Any]) -> tuple[Optional[str], Optiona
         return b64, mime
 
     return None, None
+
+
+# Action tools that inject keyboard / pointer input and take delivery_mode.
+_INPUT_TOOLS = frozenset({
+    "click", "double_click", "right_click", "middle_click", "drag", "scroll",
+    "type_text", "press_key", "hotkey",
+})
+
+
+def _error_code(out: Dict[str, Any]) -> Optional[str]:
+    """The structured ``code`` of a failed cua-driver call, if any."""
+    if not out.get("isError"):
+        return None
+    sc = out.get("structuredContent")
+    code = sc.get("code") if isinstance(sc, dict) else None
+    return code if isinstance(code, str) else None
 
 
 def _ingest_windows(raw_windows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -1632,6 +1684,16 @@ class CuaDriverBackend(ComputerUseBackend):
                 for e in elements
                 if e.element_token
             }
+            # cua-driver 0.76 returns only the markdown tree plus a
+            # `snapshot_id`, and documents the token for row [N] as
+            # "<snapshot_id>:N". Its action tools no longer take
+            # element_index, so build the tokens here.
+            snap_id = (gws_out.get("structuredContent") or {}).get("snapshot_id")
+            if (not self._snapshot_tokens and elements
+                    and isinstance(snap_id, str) and snap_id):
+                self._snapshot_tokens = {
+                    e.index: f"{snap_id}:{e.index}" for e in elements
+                }
 
             # Image may arrive as an MCP image part or inside
             # structuredContent (screenshot_png_b64) depending on the driver
@@ -1788,7 +1850,8 @@ class CuaDriverBackend(ComputerUseBackend):
         if pid is None:
             return ActionResult(ok=False, action="type_text",
                                 message="No active window — call capture() first.")
-        return self._action("type_text", {"pid": pid, "text": text})
+        return self._action("type_text", self._with_window(
+            "type_text", {"pid": pid, "text": text}))
 
     def key(self, keys: str) -> ActionResult:
         pid = self._active_pid
@@ -1803,9 +1866,19 @@ class CuaDriverBackend(ComputerUseBackend):
 
         if modifiers:
             # hotkey requires at least one modifier + one key.
-            return self._action("hotkey", {"pid": pid, "keys": modifiers + [key_name]})
+            return self._action("hotkey", self._with_window(
+                "hotkey", {"pid": pid, "keys": modifiers + [key_name]}))
         else:
-            return self._action("press_key", {"pid": pid, "key": key_name})
+            return self._action("press_key", self._with_window(
+                "press_key", {"pid": pid, "key": key_name}))
+
+    def _with_window(self, tool: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        """Add the captured window_id so key events go to (and foreground
+        delivery activates) that window, not whichever one the pid owns first."""
+        if (self._active_window_id is not None
+                and self._session.accepts_arg(tool, "window_id")):
+            args["window_id"] = self._active_window_id
+        return args
 
     # ── Value setter ────────────────────────────────────────────────
     def set_value(self, value: str, element: Optional[int] = None) -> ActionResult:
@@ -2191,17 +2264,98 @@ class CuaDriverBackend(ComputerUseBackend):
             return
         args["element_token"] = token
 
+    def _foreground_policy(self) -> str:
+        """How input tools pick cua-driver's ``delivery_mode``.
+
+        ``foreground``: always ask for real input to an activated window.
+        ``auto``: try background, and retry in foreground when the driver
+        refuses background delivery (``background_unavailable``).
+        ``background``: never escalate (the driver default).
+
+        Chromium/Electron drop synthetic (XSendEvent) key and pointer events
+        aimed at a window that does not hold the input focus; cua-driver
+        0.76 refuses them outright, 0.7.x reported success while Chrome
+        silently dropped them. A per-thread webtop container is a private
+        desktop, so bringing its window forward steals nobody's focus:
+        default to foreground there. On a user's own desktop keep the
+        no-focus-steal default unless HERMES_COMPUTER_USE_DELIVERY says so.
+        """
+        env = os.environ.get("HERMES_COMPUTER_USE_DELIVERY", "").strip().lower()
+        if env in ("foreground", "auto", "background"):
+            return env
+        return "foreground" if self._container else "background"
+
+    def _refocus_target(self) -> None:
+        """Recover from a window manager that will not re-activate the target.
+
+        Seen with xfwm4 in the webtop containers: after Chrome's omnibox
+        popup closes, X input focus stays on Chrome but _NET_ACTIVE_WINDOW
+        drops to 0. xfwm4 then ignores _NET_ACTIVE_WINDOW requests for the
+        window it already considers focused, so cua-driver's foreground
+        path times out ("did not become the active, focused window").
+        Activating some other window first and then the target makes xfwm4
+        hand focus back properly.
+        """
+        pid, wid = self._active_pid, self._active_window_id
+        if pid is None:
+            return
+        try:
+            lw = self._session.call_tool(
+                "list_windows", {"on_screen_only": True, "session": self._session_id})
+            windows = _ingest_windows((lw.get("structuredContent") or {}).get("windows") or [])
+            others = [w for w in windows if w["window_id"] != wid and w["pid"] != pid]
+            # Prefer the desktop backdrop: activating it changes nothing visible.
+            others.sort(key=lambda w: 0 if (w.get("title") or "").lower() == "desktop" else 1)
+            if others:
+                o = others[0]
+                self._session.call_tool("bring_to_front", {
+                    "pid": o["pid"], "window_id": o["window_id"], "session": self._session_id})
+            args: Dict[str, Any] = {"pid": pid, "session": self._session_id}
+            if wid is not None:
+                args["window_id"] = wid
+            self._session.call_tool("bring_to_front", args)
+            time.sleep(0.15)
+        except Exception as e:
+            logger.debug("cua-driver refocus of pid %s failed: %s", pid, e)
+
     def _action(self, name: str, args: Dict[str, Any]) -> ActionResult:
         # Attach the snapshot's element_token whenever the call carries
         # an element_index and the target tool advertises support.
         self._maybe_attach_element_token(name, args)
+        # cua-driver 0.76 removed element_index from click/press_key/...;
+        # the token alone addresses the element there.
+        if "element_index" in args and not self._session.accepts_arg(name, "element_index"):
+            idx = args.pop("element_index")
+            if "element_token" not in args:
+                token = self._snapshot_tokens.get(idx) if isinstance(idx, int) else None
+                if not token:
+                    return ActionResult(
+                        ok=False, action=name,
+                        message=f"element {idx} has no element_token in the last capture; "
+                                "call capture() again and use an index from it.")
+                args["element_token"] = token
         # Carry this run's session id so the cua-driver agent cursor
         # and per-session state (config overrides, recording ownership)
         # stay tied to this run. setdefault preserves any explicit
         # session a caller already supplied.
         args.setdefault("session", self._session_id)
+        is_input = (name in _INPUT_TOOLS
+                    and self._session.accepts_arg(name, "delivery_mode"))
+        policy = self._foreground_policy() if is_input else "background"
+        if policy == "foreground":
+            args.setdefault("delivery_mode", "foreground")
         try:
             out = self._session.call_tool(name, args)
+            code = _error_code(out)
+            if (code == "background_unavailable" and policy == "auto"
+                    and args.get("delivery_mode") != "foreground"):
+                args = dict(args, delivery_mode="foreground")
+                out = self._session.call_tool(name, args)
+                code = _error_code(out)
+            if code == "foreground_unavailable" and args.get("delivery_mode") == "foreground":
+                logger.info("cua-driver %s: target not activatable; re-focusing and retrying", name)
+                self._refocus_target()
+                out = self._session.call_tool(name, args)
         except Exception as e:
             logger.exception("cua-driver %s call failed", name)
             return ActionResult(ok=False, action=name, message=f"cua-driver error: {e}")
