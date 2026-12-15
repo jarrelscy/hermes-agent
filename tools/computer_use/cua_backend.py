@@ -101,6 +101,14 @@ _DESKTOP_WINDOW_NAMES = (
 )
 
 
+# Exact X11 titles of desktop-shell windows (backdrop, panels, docks) that
+# a bare capture() should not pick on Linux, where list_windows has no z-order.
+_LINUX_SHELL_WINDOW_TITLES = frozenset({
+    "desktop", "xfdesktop", "xfce4-panel", "plank", "tint2", "polybar",
+    "lxpanel", "mate-panel", "gnome-shell", "plasmashell", "budgie-panel",
+})
+
+
 # Env var cua-driver reads to gate its anonymous usage telemetry (PostHog).
 # Setting it to "0" disables telemetry; absence => the binary's own default
 # (telemetry ON upstream).
@@ -1207,6 +1215,7 @@ def _ingest_windows(raw_windows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             "off_screen": not w.get("is_on_screen", True),
             "title": w.get("title", ""),
             "z_index": w.get("z_index", 0),
+            "has_z_index": "z_index" in w,
         })
     return windows
 
@@ -1410,6 +1419,14 @@ class CuaDriverBackend(ComputerUseBackend):
             app_lower = app.lower()
             filtered = [w for w in windows if app_lower in w["app_name"].lower()]
             if not filtered:
+                # Linux cua-driver reports app_name "" for most X11 windows;
+                # fall back to the window title ("... - Google Chrome").
+                # Only for windows with no app_name, so a localized macOS
+                # name (計算機 vs "Calculator") still reports a clean miss.
+                filtered = [w for w in windows
+                            if not w["app_name"]
+                            and app_lower in (w.get("title") or "").lower()]
+            if not filtered:
                 return CaptureResult(
                     mode=mode, width=0, height=0, png_b64=None,
                     elements=[], app="",
@@ -1425,6 +1442,18 @@ class CuaDriverBackend(ComputerUseBackend):
 
         # Pick first on-screen window (sorted by z_index / z-order above).
         target = next((w for w in windows if not w["off_screen"]), windows[0])
+        if not app and not any(w.get("has_z_index") for w in windows):
+            # The Linux driver reports no z_index: list_windows is
+            # _NET_CLIENT_LIST order (oldest first), so the first entry is
+            # the desktop backdrop and every bare capture photographed the
+            # wallpaper. Prefer the most recently mapped real app window.
+            def _is_shell(w: Dict[str, Any]) -> bool:
+                names = {(w.get("app_name") or "").strip().lower(),
+                         (w.get("title") or "").strip().lower()}
+                return bool(names & _LINUX_SHELL_WINDOW_TITLES)
+            apps_ = [w for w in windows if not w["off_screen"] and not _is_shell(w)]
+            if apps_:
+                target = apps_[-1]
         self._active_pid = target["pid"]
         self._active_window_id = target["window_id"]
         app_name = target["app_name"]
@@ -1676,8 +1705,13 @@ class CuaDriverBackend(ComputerUseBackend):
             args["element_index"] = element
             args["window_id"] = self._active_window_id
         elif x is not None and y is not None:
+            # cua-driver-rs resolves x/y against a window's screenshot
+            # ("Provide either (window_id + x/y) or (pid + element_index)");
+            # without window_id the Linux driver rejects the click.
             args["x"] = x
             args["y"] = y
+            if self._active_window_id is not None:
+                args["window_id"] = self._active_window_id
         else:
             return ActionResult(ok=False, action=tool,
                                 message="click requires element= or x/y.")
@@ -1711,6 +1745,9 @@ class CuaDriverBackend(ComputerUseBackend):
         elif from_xy is not None and to_xy is not None:
             args["from_x"], args["from_y"] = int(from_xy[0]), int(from_xy[1])
             args["to_x"], args["to_y"] = int(to_xy[0]), int(to_xy[1])
+            if self._active_window_id is not None:
+                # Window-local screenshot pixels need their window.
+                args["window_id"] = self._active_window_id
         else:
             return ActionResult(ok=False, action="drag",
                                 message="drag requires from_element/to_element or from_coordinate/to_coordinate.")
@@ -1741,6 +1778,8 @@ class CuaDriverBackend(ComputerUseBackend):
         elif x is not None and y is not None:
             args["x"] = x
             args["y"] = y
+            if self._active_window_id is not None:
+                args["window_id"] = self._active_window_id
         return self._action("scroll", args)
 
     # ── Keyboard ───────────────────────────────────────────────────
