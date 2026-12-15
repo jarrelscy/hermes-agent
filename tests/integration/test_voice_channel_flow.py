@@ -759,3 +759,29 @@ class TestEchoPreventionFlow:
         completed = receiver.check_silence()
         assert len(completed) == 1
         assert completed[0][0] == 42
+
+
+@pytest.mark.skipif(not OPUS_AVAILABLE, reason="Opus codec not available")
+class TestRealtimeFrameSink:
+    """``voice.mode: realtime``: decoded frames go to the sink, not the utterance buffers."""
+
+    def test_decoded_frames_reach_the_sink(self):
+        import numpy as np
+
+        key = _make_secret_key()
+        receiver = _make_voice_receiver(key)
+        receiver.map_ssrc(100, 42)
+        got = []
+        receiver.set_frame_sink(lambda ssrc, uid, pcm: got.append((ssrc, uid, pcm)))
+        encoder = discord.opus.Encoder()
+        t = np.arange(960) / 48000
+        frame = (0.3 * 32767 * np.sin(2 * np.pi * 440 * t)).astype(np.int16)
+        stereo = np.repeat(frame[:, None], 2, axis=1).tobytes()
+        for seq in range(1, 6):
+            packet = _build_encrypted_rtp_packet(key, encoder.encode(stereo, 960), ssrc=100, seq=seq,
+                                                 timestamp=960 * seq)
+            receiver._on_packet(packet)
+        assert len(got) == 5
+        assert all(ssrc == 100 and uid == 42 and len(pcm) == 3840 for ssrc, uid, pcm in got)
+        assert not receiver._buffers.get(100)          # nothing buffered for the Whisper path
+        assert receiver.check_silence() == []

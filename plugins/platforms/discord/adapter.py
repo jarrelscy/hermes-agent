@@ -417,6 +417,12 @@ class VoiceReceiver:
         # Debug logging counter (instance-level to avoid cross-instance races)
         self._packet_debug_count = 0
 
+        # ``voice.mode: realtime``: every decoded 20 ms frame goes to this
+        # callable as ``sink(ssrc, user_id, pcm)`` (on the socket-reader
+        # thread) instead of the utterance buffers; the Realtime server does
+        # the turn detection, so none of the RMS/VAD logic below runs.
+        self._frame_sink: Optional[Callable[[int, int, bytes], None]] = None
+
         # End-of-utterance tuning, from config.yaml ``voice:`` block.
         # ``silence_threshold_seconds``: how long after the last VOICED packet
         # before an utterance is considered complete and sent to STT — lower
@@ -526,6 +532,10 @@ class VoiceReceiver:
             self._last_speech_ts.clear()
             self._utt_stats.clear()
         logger.info("VoiceReceiver stopped")
+
+    def set_frame_sink(self, sink: Optional[Callable[[int, int, bytes], None]]) -> None:
+        """Send every decoded frame to ``sink`` instead of buffering utterances."""
+        self._frame_sink = sink
 
     def pause(self):
         self._paused = True
@@ -798,6 +808,14 @@ class VoiceReceiver:
             if ssrc not in self._decoders:
                 self._decoders[ssrc] = discord.opus.Decoder()
             pcm = self._decoders[ssrc].decode(decrypted)
+            sink = self._frame_sink
+            if sink is not None:
+                with self._lock:
+                    user_id = self._ssrc_to_user.get(ssrc, 0)
+                if not user_id:
+                    user_id = self._infer_user_for_ssrc(ssrc)
+                sink(ssrc, user_id, pcm)
+                return
             now = time.monotonic()
             rms = self._frame_rms(pcm)
             with self._lock:
@@ -1117,6 +1135,12 @@ class DiscordAdapter(BasePlatformAdapter):
         # inactivity auto-disconnect is suppressed so it sits in the channel
         # and keeps listening indefinitely (car / always-on use).
         self._voice_stay_connected: bool = self._load_stay_connected()
+        # ``voice.mode: realtime``: per guild, the Realtime session (one per
+        # voice connection) and its background-task manager (kept across
+        # reconnects and rejoins so a running computer task still reports back).
+        self._voice_realtime: Dict[int, Any] = {}  # guild_id -> RealtimeVoiceSession
+        self._voice_realtime_sources: Dict[int, Any] = {}  # guild_id -> StreamingAudioSource
+        self._voice_realtime_tasks: Dict[int, Any] = {}  # guild_id -> VoiceTaskManager
         # Track threads where the bot has participated so follow-up messages
         # in those threads don't require @mention.  Persisted to disk so the
         # set survives gateway restarts.
@@ -1736,6 +1760,11 @@ class DiscordAdapter(BasePlatformAdapter):
                 await self.leave_voice_channel(guild_id)
             except Exception as e:  # pragma: no cover - defensive logging
                 logger.debug("[%s] Error leaving voice channel %s: %s", self.name, guild_id, e)
+        for _mgr in list(getattr(self, "_voice_realtime_tasks", {}).values()):
+            try:
+                await _mgr.cancel_all()
+            except Exception as e:  # pragma: no cover - defensive logging
+                logger.debug("[%s] Error cancelling voice tasks: %s", self.name, e)
 
         if self._client:
             try:
@@ -3395,6 +3424,16 @@ class DiscordAdapter(BasePlatformAdapter):
             self._voice_clients[guild_id] = vc
             self._reset_voice_timeout(guild_id)
 
+            # ``voice.mode: realtime``: a Realtime server owns the whole spoken
+            # conversation; no Whisper / TTS / RMS VAD / mixer.
+            realtime_cfg = self._realtime_voice_config()
+            if realtime_cfg is not None:
+                try:
+                    await self._start_realtime_voice(guild_id, vc, realtime_cfg)
+                except Exception as e:
+                    logger.warning("Realtime voice failed to start: %s", e, exc_info=True)
+                return True
+
             # Start voice receiver (Phase 2: listen to users)
             try:
                 receiver = VoiceReceiver(vc, allowed_user_ids=self._allowed_user_ids)
@@ -3417,6 +3456,108 @@ class DiscordAdapter(BasePlatformAdapter):
 
             return True
 
+    # ------------------------------------------------------------------
+    # Realtime voice (``voice.mode: realtime``)
+    # ------------------------------------------------------------------
+
+    def _realtime_voice_config(self):
+        """The Realtime voice config when ``voice.mode`` is ``realtime``, else None.
+
+        Read on every join, so switching modes takes effect on the next
+        (re)join without restarting the gateway.
+        """
+        try:
+            from hermes_cli.config import read_raw_config
+            voice_cfg = (read_raw_config() or {}).get("voice") or {}
+        except Exception:
+            return None
+        try:
+            from .realtime_voice import RealtimeVoiceConfig, realtime_mode_enabled
+        except ImportError:  # loaded as a top-level module (plugin loader)
+            from realtime_voice import RealtimeVoiceConfig, realtime_mode_enabled
+        if not realtime_mode_enabled(voice_cfg):
+            return None
+        return RealtimeVoiceConfig.from_voice_config(voice_cfg)
+
+    def _realtime_task_manager(self, guild_id: int, cfg):
+        try:
+            from .realtime_voice import VoiceTaskManager
+        except ImportError:
+            from realtime_voice import VoiceTaskManager
+        mgr = self._voice_realtime_tasks.get(guild_id)
+        if mgr is None:
+            runner = getattr(self, "gateway_runner", None)
+            run_task = getattr(runner, "run_voice_realtime_task", None)
+
+            async def task_runner(instruction, task_id, on_progress, set_agent):
+                return await run_task(self, guild_id, instruction, task_id, on_progress, set_agent)
+
+            async def on_event(task, kind, text):
+                session = self._voice_realtime.get(guild_id)
+                if session is not None:
+                    await session.task_event(task, kind, text)
+                elif kind == "finished":
+                    # No voice connection right now: the result still reaches the text channel.
+                    await self._voice_text_notify(guild_id, f"**[Voice task {task.id}]** {task.status}: "
+                                                            f"{(task.result or task.error)[:1800]}")
+
+            mgr = VoiceTaskManager(task_runner if run_task else None, on_event,
+                                   max_tasks=cfg.max_tasks, timeout_s=cfg.task_timeout_s)
+            self._voice_realtime_tasks[guild_id] = mgr
+        mgr.max_tasks, mgr.timeout_s = cfg.max_tasks, cfg.task_timeout_s
+        return mgr
+
+    async def _voice_text_notify(self, guild_id: int, text: str) -> None:
+        text_ch_id = self._voice_text_channels.get(guild_id)
+        if not text_ch_id or not self._client:
+            return
+        ch = self._client.get_channel(text_ch_id)
+        if ch is None:
+            return
+        safe = text[:2000].replace("@everyone", "@\u200beveryone").replace("@here", "@\u200bhere")
+        await ch.send(safe)
+
+    async def _start_realtime_voice(self, guild_id: int, vc, cfg) -> None:
+        """Connect the voice client to the Realtime server: audio both ways, tools, background tasks."""
+        try:
+            from .realtime_voice import RealtimeVoiceSession, StreamingAudioSource
+        except ImportError:
+            from realtime_voice import RealtimeVoiceSession, StreamingAudioSource
+
+        source = StreamingAudioSource(gain=cfg.output_gain)
+        if vc.is_playing():
+            vc.stop()
+        vc.play(source, after=self._mixer_after(guild_id))
+        self._voice_realtime_sources[guild_id] = source
+
+        guild = self._client.get_guild(guild_id) if self._client is not None else None
+
+        def allow_user(user_id: int) -> bool:
+            return self._is_allowed_user(str(user_id), guild=guild, is_dm=False)
+
+        async def ensure_playback():
+            v = self._voice_clients.get(guild_id)
+            if v is not None and v.is_connected() and not v.is_playing() and not v.is_paused():
+                logger.warning("Realtime voice player was dead (guild=%d); restarting playback", guild_id)
+                v.play(source, after=self._mixer_after(guild_id))
+
+        session = RealtimeVoiceSession(
+            cfg, source, self._realtime_task_manager(guild_id, cfg),
+            notify_text=lambda text: self._voice_text_notify(guild_id, text),
+            allow_user=allow_user,
+            on_activity=lambda: self._reset_voice_timeout(guild_id),
+            ensure_playback=ensure_playback,
+            name=f"{self.name}:{guild_id}",
+        )
+        self._voice_realtime[guild_id] = session
+        receiver = VoiceReceiver(vc, allowed_user_ids=self._allowed_user_ids)
+        receiver.set_frame_sink(session.push_user_audio)
+        receiver.start()
+        self._voice_receivers[guild_id] = receiver
+        # UDP keepalive is not needed: the player sends a frame every 20 ms.
+        await session.start()
+        logger.info("Realtime voice started (guild=%d, server=%s)", guild_id, cfg.url)
+
     async def leave_voice_channel(self, guild_id: int) -> None:
         """Disconnect from the voice channel in a guild."""
         async with self._voice_locks.setdefault(guild_id, asyncio.Lock()):
@@ -3432,7 +3573,15 @@ class DiscordAdapter(BasePlatformAdapter):
         """
         receiver = self._voice_receivers.pop(guild_id, None)
         if receiver:
+            receiver.set_frame_sink(None)
             receiver.stop()
+        realtime = getattr(self, "_voice_realtime", {}).pop(guild_id, None)
+        if realtime is not None:
+            try:
+                await realtime.stop()
+            except Exception as e:
+                logger.debug("Realtime voice stop failed (guild=%d): %s", guild_id, e)
+        getattr(self, "_voice_realtime_sources", {}).pop(guild_id, None)
         listen_task = self._voice_listen_tasks.pop(guild_id, None)
         if listen_task:
             listen_task.cancel()
@@ -3475,6 +3624,12 @@ class DiscordAdapter(BasePlatformAdapter):
         vc = self._voice_clients.get(guild_id)
         if not vc or not vc.is_connected():
             return False
+
+        # Realtime mode: the Realtime server is the only voice in the channel.
+        # Spoken copies of text-chat replies are skipped (the text is still sent).
+        if getattr(self, "_voice_realtime", {}).get(guild_id) is not None:
+            logger.info("Realtime voice active (guild=%d); not playing %s", guild_id, audio_path)
+            return True
 
         # ── Mixer path (overlap + ducking) ──────────────────────────────
         mixer = await self._ensure_mixer_playing(guild_id) if getattr(self, "_voice_mixers", None) else None

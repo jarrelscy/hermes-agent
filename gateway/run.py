@@ -13318,6 +13318,119 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
 
 
+    async def run_voice_realtime_task(
+        self,
+        adapter,
+        guild_id: int,
+        instruction: str,
+        task_id: str,
+        on_progress,
+        set_agent,
+    ) -> str:
+        """Run a background task asked for by voice (``voice.mode: realtime``).
+
+        The Realtime voice model calls ``computer_task``; this runs Hermes'
+        normal agent loop (same model, toolsets and computer use as the linked
+        Discord text channel) and returns its final response.  Tool progress is
+        reported through ``on_progress(kind, text)`` and the agent is handed to
+        ``set_agent`` so the task can be interrupted.  Called from the event
+        loop; the agent runs in the gateway executor.
+        """
+        import uuid as _uuid
+        from run_agent import AIAgent
+
+        text_ch_id = adapter._voice_text_channels.get(guild_id)
+        source_data = getattr(adapter, "_voice_sources", {}).get(guild_id)
+        if source_data:
+            source = SessionSource.from_dict(source_data)
+        else:
+            source = SessionSource(
+                platform=Platform.DISCORD,
+                chat_id=str(text_ch_id or guild_id),
+                user_id="voice",
+                user_name="voice",
+                chat_type="channel",
+            )
+
+        user_config = _load_gateway_config()
+        model, runtime_kwargs = self._resolve_session_agent_runtime(source=source, user_config=user_config)
+        if not runtime_kwargs.get("api_key") and not runtime_kwargs.get("base_url"):
+            raise RuntimeError("no provider credentials configured")
+        platform_key = _platform_config_key(source.platform)
+        from hermes_cli.tools_config import _get_platform_tools
+        rt_cfg = ((user_config.get("voice") or {}).get("realtime") or {})
+        enabled_toolsets = rt_cfg.get("task_toolsets") or sorted(_get_platform_tools(user_config, platform_key))
+        enabled_toolsets = sorted(set(enabled_toolsets) | {"computer_use"})
+        agent_cfg = user_config.get("agent") or {}
+        disabled_toolsets = agent_cfg.get("disabled_toolsets") or None
+        pr = self._provider_routing
+        turn_route = self._resolve_turn_agent_config(instruction, model, runtime_kwargs)
+        prompt = (
+            "[This task was started by voice from a Discord voice call. Work autonomously; nobody can answer "
+            "questions until you are done. Finish with a short plain-text summary of the outcome (two or three "
+            "sentences, no markdown): it is read aloud.]\n\n" + instruction
+        )
+
+        def progress(event_type: str, tool_name: str = None, preview: str = None, args: dict = None, **kwargs):
+            try:
+                if event_type == "tool.started" and tool_name and tool_name != "_thinking":
+                    text = tool_name
+                    if tool_name == "computer_use" and isinstance(args, dict) and args.get("action"):
+                        text += f" {args.get('action')}"
+                    if preview:
+                        text += f": {str(preview).strip()[:120]}"
+                    on_progress("tool", text)
+                elif event_type == "_thinking" and tool_name:
+                    on_progress("thinking", f"thinking: {str(tool_name).strip()[:160]}")
+            except Exception:
+                logger.debug("voice task progress failed", exc_info=True)
+
+        def run_sync():
+            agent = AIAgent(
+                model=turn_route["model"],
+                **turn_route["runtime"],
+                max_iterations=_current_max_iterations(),
+                quiet_mode=True,
+                verbose_logging=False,
+                enabled_toolsets=enabled_toolsets,
+                disabled_toolsets=disabled_toolsets,
+                reasoning_config=self._resolve_session_reasoning_config(source=source),
+                service_tier=self._load_service_tier(),
+                request_overrides=turn_route.get("request_overrides"),
+                providers_allowed=pr.get("only"),
+                providers_ignored=pr.get("ignore"),
+                providers_order=pr.get("order"),
+                provider_sort=pr.get("sort"),
+                provider_require_parameters=pr.get("require_parameters", False),
+                provider_data_collection=pr.get("data_collection"),
+                session_id=f"voice_{task_id}_{_uuid.uuid4().hex[:8]}",
+                platform=platform_key,
+                user_id=source.user_id,
+                user_id_alt=source.user_id_alt,
+                user_name=source.user_name,
+                chat_id=source.chat_id,
+                chat_name=source.chat_name,
+                chat_type=source.chat_type,
+                thread_id=source.thread_id,
+                session_db=getattr(self._session_db, "_db", self._session_db),
+                fallback_model=self._refresh_fallback_model(),
+                tool_progress_callback=progress,
+            )
+            set_agent(agent)
+            try:
+                return agent.run_conversation(user_message=prompt, task_id=f"voice_{task_id}")
+            finally:
+                set_agent(None)
+                self._cleanup_agent_resources(agent)
+
+        logger.info("Voice task %s started: %s", task_id, instruction[:200])
+        result = await self._run_in_executor_with_context(run_sync)
+        response = (result or {}).get("final_response") or ""
+        if not response and result and result.get("error"):
+            raise RuntimeError(str(result["error"]))
+        logger.info("Voice task %s finished: %s", task_id, response[:200])
+        return response
+
     async def _run_background_task(
         self,
         prompt: str,
