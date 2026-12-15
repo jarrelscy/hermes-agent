@@ -1867,6 +1867,11 @@ class CuaDriverBackend(ComputerUseBackend):
 
         app_lower = app.lower()
         matched = [w for w in windows if app_lower in w["app_name"].lower()]
+        if not matched:
+            # Same Linux fallback as capture(): match the title of windows
+            # whose app_name is empty.
+            matched = [w for w in windows if not w["app_name"]
+                       and app_lower in (w.get("title") or "").lower()]
         # Don't silently fall back to the frontmost window when the filter
         # matches nothing — that hides the real failure (often a localized
         # macOS app name mismatch, e.g. caller passed "Calculator" but
@@ -1875,10 +1880,10 @@ class CuaDriverBackend(ComputerUseBackend):
         if target:
             self._active_pid = target["pid"]
             self._active_window_id = target["window_id"]
-            self._last_app = target["app_name"]  # preserve for capture_after= follow-ups
+            self._last_app = target["app_name"] or app  # preserve for capture_after= follow-ups
             return ActionResult(
                 ok=True, action="focus_app",
-                message=f"Targeted {target['app_name']} (pid {self._active_pid}, "
+                message=f"Targeted {target['app_name'] or target.get('title')} (pid {self._active_pid}, "
                         f"window {self._active_window_id}) without raising window.",
             )
         return ActionResult(ok=False, action="focus_app",
