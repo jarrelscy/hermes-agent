@@ -3263,6 +3263,17 @@ DEFAULT_CONFIG = {
         # every invocation (MCP backend, status, doctor, install). Set true
         # to let cua-driver use its own default (telemetry on).
         "cua_telemetry": False,
+        # Convention for `coordinate` / `from_coordinate` / `to_coordinate`:
+        #   "pixels"          - pixels of the last screenshot (default)
+        #   "normalized_1000" - 0-1000 over the last screenshot, (0,0) top-left,
+        #                       (1000,1000) bottom-right; Hermes converts to
+        #                       pixels. Better for Qwen-VL/DeepSeek-style
+        #                       grounding models.
+        "coordinate_space": "pixels",
+        # Per-model overrides of coordinate_space, keyed by model name
+        # (exact, then fnmatch glob; case-insensitive), e.g.
+        #   {"local": "normalized_1000", "qwen*-vl*": "normalized_1000"}
+        "model_coordinate_space": {},
     },
 
     # Hermes Desktop (Electron app) launch options. These only affect

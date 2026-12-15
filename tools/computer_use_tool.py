@@ -7,6 +7,7 @@ the file structure clean. This shim exists because tools.registry auto-imports
 
 from __future__ import annotations
 
+from tools.computer_use.coords import dynamic_schema_overrides as _cu_schema_overrides
 from tools.computer_use.schema import COMPUTER_USE_SCHEMA
 from tools.computer_use.tool import (
     check_computer_use_requirements,
@@ -22,6 +23,9 @@ registry.register(
     schema=COMPUTER_USE_SCHEMA,
     handler=lambda args, **kw: handle_computer_use(args, **kw),
     check_fn=check_computer_use_requirements,
+    # Coordinate descriptions follow computer_use.coordinate_space /
+    # model_coordinate_space (pixels vs normalized 0-1000).
+    dynamic_schema_overrides=_cu_schema_overrides,
     requires_env=[],
     description=(
         "Universal desktop control via cua-driver (macOS, Windows, Linux). Works with any "

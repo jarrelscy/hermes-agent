@@ -48,6 +48,7 @@ import sys
 import threading
 from typing import Any, Dict, List, Optional, Tuple
 
+from tools.computer_use import coords as _coords
 from tools.computer_use.backend import (
     ActionResult,
     CaptureResult,
@@ -410,6 +411,81 @@ def _summarize_action(action: str, args: Dict[str, Any]) -> str:
     return action
 
 
+def _remember_capture(backend: ComputerUseBackend, cap: CaptureResult) -> None:
+    """Record the size of the screenshot the model is about to see.
+
+    Normalized (0-1000) coordinates are relative to this image. Use the
+    encoded image's own dimensions when available (that is what reaches the
+    model); fall back to the capture's reported size.
+    """
+    try:
+        dims = _image_dimensions_from_b64(cap.png_b64 or "") if cap.png_b64 else None
+        w, h = dims if dims else (cap.width, cap.height)
+        if w and h:
+            backend._hermes_capture_size = (int(w), int(h))
+    except Exception:  # pragma: no cover - defensive
+        pass
+
+
+def _convert_point(backend: ComputerUseBackend, point: Any, space: str):
+    """Return an (x, y) tuple in screenshot pixels for a model-supplied point.
+
+    ``None`` passes through. In pixel mode the point is returned unchanged.
+    Raises ValueError for malformed points or a missing capture in
+    normalized mode.
+    """
+    if point is None:
+        return None
+    if not isinstance(point, (list, tuple)) or len(point) != 2 or point[0] is None:
+        return None
+    if space != _coords.NORM1000:
+        return (point[0], point[1])
+    return _coords.to_screenshot_pixels(
+        point[0], point[1], getattr(backend, "_hermes_capture_size", None),
+    )
+
+
+def _annotate_normalized(res: ActionResult, args: Dict[str, Any]) -> None:
+    """Echo the normalized->pixel mapping in the action result."""
+    info = args.get("_normalized")
+    if not info:
+        return
+    try:
+        pairs = ", ".join(
+            f"{k} {info['input'][k]} -> px {info['pixels'][k]}" for k in info["input"]
+        )
+        note = f"normalized 0-1000 over {info['screenshot_size']} screenshot: {pairs}"
+        res.message = f"{res.message} ({note})" if res.message else note
+    except Exception:  # pragma: no cover - defensive
+        pass
+
+
+def _convert_coordinate_args(backend: ComputerUseBackend, args: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a copy of ``args`` with coordinate fields in screenshot pixels.
+
+    Records the original normalized values under ``_normalized`` so the
+    action result can echo them for debugging.
+    """
+    space = _coords.resolve_coordinate_space()
+    if space != _coords.NORM1000:
+        return args
+    out = dict(args)
+    original = {}
+    for key in ("coordinate", "from_coordinate", "to_coordinate"):
+        if args.get(key):
+            pt = _convert_point(backend, args[key], space)
+            if pt is not None:
+                original[key] = list(args[key])
+                out[key] = [pt[0], pt[1]]
+    if original:
+        out["_normalized"] = {
+            "input": original,
+            "screenshot_size": list(getattr(backend, "_hermes_capture_size", ()) or ()),
+            "pixels": {k: out[k] for k in original},
+        }
+    return out
+
+
 def _dispatch(backend: ComputerUseBackend, action: str, args: Dict[str, Any]) -> Any:
     capture_after = bool(args.get("capture_after"))
 
@@ -418,7 +494,14 @@ def _dispatch(backend: ComputerUseBackend, action: str, args: Dict[str, Any]) ->
         if mode not in {"som", "vision", "ax"}:
             return json.dumps({"error": f"bad mode {mode!r}; use som|vision|ax"})
         cap = backend.capture(mode=mode, app=args.get("app"))
+        _remember_capture(backend, cap)
         return _capture_response(cap, max_elements=_coerce_max_elements(args.get("max_elements")))
+
+    # Normalized (0-1000) coordinates -> pixels of the last screenshot.
+    try:
+        args = _convert_coordinate_args(backend, args)
+    except (TypeError, ValueError) as e:
+        return json.dumps({"error": f"{action}: {e}"})
 
     if action == "wait":
         seconds = float(args.get("seconds", 1.0))
@@ -455,6 +538,7 @@ def _dispatch(backend: ComputerUseBackend, action: str, args: Dict[str, Any]) ->
             x=x, y=y, button=button or "left", click_count=click_count,
             modifiers=args.get("modifiers"),
         )
+        _annotate_normalized(res, args)
         return _maybe_follow_capture(backend, res, capture_after)
 
     if action == "drag":
@@ -472,6 +556,7 @@ def _dispatch(backend: ComputerUseBackend, action: str, args: Dict[str, Any]) ->
             button=args.get("button", "left"),
             modifiers=args.get("modifiers"),
         )
+        _annotate_normalized(res, args)
         return _maybe_follow_capture(backend, res, capture_after)
 
     if action == "scroll":
@@ -484,6 +569,7 @@ def _dispatch(backend: ComputerUseBackend, action: str, args: Dict[str, Any]) ->
             y=coord[1] if coord and coord[1] is not None else None,
             modifiers=args.get("modifiers"),
         )
+        _annotate_normalized(res, args)
         return _maybe_follow_capture(backend, res, capture_after)
 
     if action == "type":
@@ -624,13 +710,18 @@ def _capture_response(cap: CaptureResult, max_elements: int = _DEFAULT_MAX_ELEME
     # human-readable summary references element indices the model cannot
     # find in the JSON `elements` array (e.g. max_elements=10 vs the default
     # 40-line index window).
-    element_index = _format_elements(visible_elements)
+    normalized = _coords.resolve_coordinate_space() == _coords.NORM1000
+    # In normalized mode, pixel bounds would invite the model to answer in
+    # pixels; the element index is what it should click by anyway.
+    element_index = _format_elements(visible_elements, show_bounds=not normalized)
     summary_lines = [
         f"capture mode={cap.mode} {response_width}x{response_height}"
         + (f" app={cap.app}" if cap.app else "")
         + (f" window={cap.window_title!r}" if cap.window_title else ""),
-        f"{total_elements} interactable element(s):",
     ]
+    if normalized:
+        summary_lines.append(_coords.NORM_SUMMARY_NOTE)
+    summary_lines.append(f"{total_elements} interactable element(s):")
     if element_index:
         summary_lines.extend(element_index)
     # Multimodal and AX paths both reference `summary`; build it once up-front
@@ -922,6 +1013,7 @@ def _maybe_follow_capture(
     except Exception as e:
         logger.warning("follow-up capture failed: %s", e)
         return _text_response(res)
+    _remember_capture(backend, cap)
     # Combine action summary with the capture.
     resp = _capture_response(cap)
     if isinstance(resp, dict) and resp.get("_multimodal"):
@@ -941,11 +1033,13 @@ def _maybe_follow_capture(
     return json.dumps(data)
 
 
-def _format_elements(elements: List[UIElement], max_lines: int = 40) -> List[str]:
+def _format_elements(elements: List[UIElement], max_lines: int = 40,
+                     show_bounds: bool = True) -> List[str]:
     out: List[str] = []
     for e in elements[:max_lines]:
         label = e.label.replace("\n", " ")[:60]
-        out.append(f"  #{e.index} {e.role} {label!r} @ {e.bounds}"
+        out.append(f"  #{e.index} {e.role} {label!r}"
+                   + (f" @ {e.bounds}" if show_bounds else "")
                    + (f" [{e.app}]" if e.app else ""))
     if len(elements) > max_lines:
         out.append(f"  ... +{len(elements) - max_lines} more (call capture with app= to narrow)")

@@ -248,7 +248,13 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
     # macOS-only wording (Mac, Space, cmd+s).
     if "computer_use" in agent.valid_tool_names:
         from agent.prompt_builder import computer_use_guidance
-        stable_parts.append(computer_use_guidance())
+        _cu_guidance = computer_use_guidance()
+        try:
+            from tools.computer_use.coords import guidance_note
+            _cu_guidance += guidance_note()
+        except Exception:
+            pass
+        stable_parts.append(_cu_guidance)
 
     nous_subscription_prompt = _r.build_nous_subscription_prompt(agent.valid_tool_names)
     if nous_subscription_prompt:
