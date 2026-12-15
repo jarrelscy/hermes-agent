@@ -924,6 +924,153 @@ def _host_cua_driver_path() -> Optional[str]:
     return None
 
 
+_HOST_SHA_CACHE: Dict[str, str] = {}
+_SYNCED_CONTAINERS: Dict[str, str] = {}
+
+
+def _host_sha256(path: str) -> str:
+    st = os.stat(path)
+    key = f"{path}:{st.st_mtime_ns}:{st.st_size}"
+    if key not in _HOST_SHA_CACHE:
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        _HOST_SHA_CACHE[key] = h.hexdigest()
+    return _HOST_SHA_CACHE[key]
+
+
+def sync_cua_driver_binary(container: str) -> bool:
+    """Make the container's /config/bin/cua-driver the host's binary.
+
+    The pool only copied the driver when it created a container, so a host
+    upgrade never reached containers that already existed. Called before
+    each computer_use session in a container; checks once per process per
+    (container, host binary). Replaces the file by rename so a cua-driver
+    still running from the old binary keeps working (no ETXTBSY).
+    Returns True when the in-container binary matches the host's.
+    """
+    src = _host_cua_driver_path()
+    if not src:
+        return False
+    try:
+        want = _host_sha256(src)
+        if _SYNCED_CONTAINERS.get(container) == want:
+            return True
+        r = _run(["docker", "exec", container, "sh", "-c",
+                  "sha256sum /config/bin/cua-driver 2>/dev/null | cut -d' ' -f1"],
+                 timeout=30, check=False)
+        if r.stdout.strip() != want:
+            logger.info("webtop pool: updating cua-driver in %s", container)
+            _run(["docker", "cp", src, f"{container}:/config/bin/cua-driver.new"], timeout=120)
+            _run(["docker", "exec", container, "sh", "-c",
+                  "chmod 755 /config/bin/cua-driver.new && "
+                  "mv -f /config/bin/cua-driver.new /config/bin/cua-driver"], timeout=30)
+        _SYNCED_CONTAINERS[container] = want
+        return True
+    except Exception as e:
+        logger.warning("webtop pool: cua-driver sync into %s failed: %s", container, e)
+        return False
+
+
+# cua-driver 0.7.x added an XInput2 master pointer/keyboard pair named
+# "CUA <session> mp-<pid>-<n>" per process and never removed it when the
+# process exited. Once a stale pair exists, Chrome stops taking keyboard
+# input from the core keyboard / XTEST (seen on the KasmVNC webtop: keys
+# typed after the first session never arrived). This removes pairs whose
+# owning cua-driver process is gone. Runs inside the container with the
+# image's python3 + libXi via ctypes (no extra packages).
+_XI_STALE_MASTER_CLEANUP = r"""
+import ctypes, os, re
+x = ctypes.CDLL("libX11.so.6"); xi = ctypes.CDLL("libXi.so.6")
+V = ctypes.c_void_p
+x.XOpenDisplay.restype = V
+d = x.XOpenDisplay(b":1")
+if not d:
+    raise SystemExit(0)
+class Info(ctypes.Structure):
+    _fields_ = [("deviceid", ctypes.c_int), ("name", ctypes.c_char_p), ("use", ctypes.c_int),
+                ("attachment", ctypes.c_int), ("enabled", ctypes.c_int),
+                ("num_classes", ctypes.c_int), ("classes", V)]
+class Remove(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_int), ("deviceid", ctypes.c_int), ("return_mode", ctypes.c_int),
+                ("return_pointer", ctypes.c_int), ("return_keyboard", ctypes.c_int)]
+xi.XIQueryDevice.argtypes = [V, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+xi.XIQueryDevice.restype = ctypes.POINTER(Info)
+xi.XIChangeHierarchy.argtypes = [V, V, ctypes.c_int]
+x.XSync.argtypes = [V, ctypes.c_int]
+n = ctypes.c_int()
+devs = xi.XIQueryDevice(d, 0, ctypes.byref(n))
+for i in range(n.value):
+    e = devs[i]
+    name = (e.name or b"").decode("utf-8", "replace")
+    m = re.match(r"CUA .* mp-(\d+)-\d+ pointer$", name)
+    if e.use != 1 or not m or os.path.exists("/proc/" + m.group(1)):
+        continue
+    # XIRemoveMaster=2, XIAttachToMaster=1, slaves back to core ptr(2)/kbd(3)
+    xi.XIChangeHierarchy(d, ctypes.byref(Remove(2, e.deviceid, 1, 2, 3)), 1)
+    print("removed", name)
+x.XSync(d, 0)
+"""
+
+
+def cleanup_stale_cua_input_devices(container: str) -> None:
+    """Remove XInput2 master devices left behind by dead cua-driver processes."""
+    try:
+        r = subprocess.run(
+            ["docker", "exec", "-i", "-u", "1000", "-e", "DISPLAY=:1", container,
+             "python3", "-"],
+            input=_XI_STALE_MASTER_CLEANUP, capture_output=True, text=True, timeout=20)
+        if r.stdout.strip():
+            logger.info("webtop pool: %s: %s", container, r.stdout.strip().replace("\n", "; "))
+    except Exception as e:
+        logger.debug("webtop pool: stale input-device cleanup in %s failed: %s", container, e)
+
+
+_SCREEN_SIZE_SCRIPT = r"""
+W=$1; H=$2
+cur=$(xdpyinfo 2>/dev/null | awk '/dimensions:/{print $2}')
+cw=${cur%x*}; ch=${cur#*x}
+[ -n "$cur" ] || exit 3
+[ "$cw" -ge "$W" ] && [ "$ch" -ge "$H" ] && exit 0
+out=$(xrandr 2>/dev/null | awk '/ connected/{print $1; exit}')
+[ -n "$out" ] || exit 4
+mode="${W}x${H}"
+if ! xrandr --output "$out" --mode "$mode" 2>/dev/null; then
+  mode="${W}x${H}_hermes"
+  xrandr --newmode "$mode" $((W*H*60/1000000+1)) $W $((W+48)) $((W+80)) $((W+160)) $H $((H+3)) $((H+8)) $((H+41)) 2>/dev/null
+  xrandr --addmode "$out" "$mode" 2>/dev/null
+  xrandr --output "$out" --mode "$mode" || exit 5
+fi
+echo "screen ${cur} -> ${W}x${H}"
+"""
+
+
+def ensure_screen_size(container: str) -> None:
+    """Grow the container's X screen to the configured desktop size.
+
+    The KasmVNC webtop ignores SELKIES_MANUAL_WIDTH/HEIGHT and starts Xvnc at
+    1024x768, while Chrome is launched at 2556x1398, so most of the window
+    is off-screen. Background (XSendEvent) input used to reach it anyway;
+    foreground input is real XTEST input, which only lands on-screen, so
+    clicks right of x=1024 went nowhere. Only grows the screen, never
+    shrinks it. No-op on the Selkies image, which already has the size.
+    """
+    w = _int_env("HERMES_WEBTOP_POOL_WIDTH", 2560)
+    h = _int_env("HERMES_WEBTOP_POOL_HEIGHT", 1440)
+    try:
+        r = _run(["docker", "exec", "-u", "1000", "-e", "DISPLAY=:1", container,
+                  "sh", "-c", _SCREEN_SIZE_SCRIPT, "sh", str(w), str(h)],
+                 timeout=20, check=False)
+        if r.returncode != 0:
+            logger.warning("webtop pool: could not set %s screen to %dx%d (rc=%s): %s",
+                           container, w, h, r.returncode, (r.stderr or "").strip()[:200])
+        elif r.stdout.strip():
+            logger.info("webtop pool: %s %s", container, r.stdout.strip())
+    except Exception as e:
+        logger.warning("webtop pool: screen size check in %s failed: %s", container, e)
+
+
 def _ensure_cua_driver_in_container(container: str, config_dir: Path) -> None:
     """Copy the host cua-driver binary into the container at /config/bin/.
 
@@ -950,8 +1097,12 @@ def _ensure_cua_driver_in_container(container: str, config_dir: Path) -> None:
             except Exception:
                 pass
         if need_copy:
-            shutil.copy2(src, host_bin)
-            host_bin.chmod(0o755)
+            # Copy then rename: overwriting a binary a running cua-driver
+            # is executing fails with ETXTBSY.
+            tmp_bin = host_bin.with_name(host_bin.name + ".new")
+            shutil.copy2(src, tmp_bin)
+            tmp_bin.chmod(0o755)
+            os.replace(tmp_bin, host_bin)
         # Ensure it's present inside the container at /config/bin/cua-driver
         # (bind mount makes host config_dir/bin == container /config/bin, so
         # this is usually a no-op, but docker cp guarantees it even if the
@@ -973,13 +1124,18 @@ def _ensure_cua_driver_in_container(container: str, config_dir: Path) -> None:
         # black, so every capture after the first session call photographs
         # the overlay instead of the desktop. Persisted per-container in
         # /config/.cua-driver, so one docker exec per container lifetime.
+        # cua-driver 0.76+ only changes config through a running daemon
+        # (`cua-driver serve`), which the pool does not run; the stdio
+        # `mcp` server Hermes uses handles the cursor per session, and
+        # compositing (below) keeps its overlay transparent. So a failure
+        # here is expected on new drivers and only logged at debug.
         try:
             _run(["docker", "exec", "-e", "HOME=/config", container,
                   "/config/bin/cua-driver", "config", "set",
                   "agent_cursor_enabled", "false"], timeout=15)
         except Exception as e:
-            logger.warning("webtop pool: disable agent cursor in %s failed: %s",
-                           container, e)
+            logger.debug("webtop pool: disable agent cursor in %s failed: %s",
+                         container, e)
     except Exception as e:
         logger.warning("webtop pool: ensure cua-driver in %s failed: %s", container, e)
 
@@ -1290,6 +1446,7 @@ def _create_container(entry: Dict) -> None:
     # docker-restart the autostart launches Chrome directly (it survives on the
     # root FS across restart, just not across docker rm).
     _wait_x_session(name, timeout=60)
+    ensure_screen_size(name)
     # Phase 2b: copy cua-driver into the container so computer_use can run
     # inside it (bound to its own :1 X server). /config is bind-mounted, so
     # placing the binary at /config/bin/cua-driver persists across container
