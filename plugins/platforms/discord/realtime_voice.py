@@ -368,7 +368,8 @@ class InboundStream:
         return min(heads) + self._hold if heads else None
 
     def take(self, now: float, allow: Optional[Callable[[int], bool]] = None):
-        """``(mono 48 kHz int16, [arrival times])`` of one frame period, or None if nothing may go out yet."""
+        """``(mono 48 kHz int16, [arrival times], [allowed user ids heard])`` of one frame period, or None if
+        nothing may go out yet."""
         np = _np()
         with self._lock:
             ready = [k for k, q in self._q.items() if q]
@@ -381,12 +382,13 @@ class InboundStream:
                 return None
             frames = [(self._users.get(k, 0), *self._q[k].popleft()) for k in ready]
         arrivals = [t for _, t, _ in frames]
+        heard = [uid for uid, _, _ in frames if allow is None or allow(uid)]
         parts = [pcm for uid, _, pcm in frames if allow is None or allow(uid)]
         n = max(len(p) for _, _, p in frames)
         acc = np.zeros(n, dtype=np.int32)
         for p in parts:
             acc[: len(p)] += p
-        return np.clip(acc, -32768, 32767).astype(np.int16), arrivals
+        return np.clip(acc, -32768, 32767).astype(np.int16), arrivals, heard
 
     def clear(self) -> None:
         with self._lock:
@@ -488,7 +490,7 @@ TaskRunner = Callable[[str, str, Callable[[str, str], None], Callable[[Any], Non
 class VoiceTask:
     id: str
     instruction: str
-    status: str = "running"             # running | done | failed | cancelled
+    status: str = "running"             # queued | running | done | failed | cancelled
     started_at: float = field(default_factory=time.time)
     started_mono: float = field(default_factory=time.monotonic)
     finished_at: Optional[float] = None
@@ -534,19 +536,26 @@ class VoiceTaskManager:
     running and still reports back across reconnects and voice rejoins.
     ``on_event(task, kind, text)`` is awaited for kind ``started``, ``progress``
     and ``finished``.
+
+    All tasks of a call drive the same desktop (the linked text channel's
+    webtop), so by default (``serial``) they run one at a time: a task started
+    while another runs is ``queued`` until it is done.  Two computer-use loops
+    on one screen would fight over the mouse.
     """
 
     def __init__(self, runner: Optional[TaskRunner], on_event: Callable[[VoiceTask, str, str], Awaitable[None]],
-                 max_tasks: int = 3, timeout_s: float = 1800.0) -> None:
+                 max_tasks: int = 3, timeout_s: float = 1800.0, serial: bool = True) -> None:
         self.runner, self.on_event = runner, on_event
         self.max_tasks, self.timeout_s = max_tasks, timeout_s
         self.tasks: Dict[str, VoiceTask] = {}
         self._n = 0
         self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._serial = asyncio.Lock() if serial else None
 
     @property
     def running(self) -> List[VoiceTask]:
-        return [t for t in self.tasks.values() if t.status == "running"]
+        """Tasks not finished yet (running or queued)."""
+        return [t for t in self.tasks.values() if t.status in ("running", "queued")]
 
     def start(self, instruction: str) -> VoiceTask:
         if self.runner is None:
@@ -558,7 +567,8 @@ class VoiceTaskManager:
             raise RuntimeError(f"{self.max_tasks} tasks are already running; wait for one or cancel one")
         self._loop = asyncio.get_running_loop()
         self._n += 1
-        task = VoiceTask(id=f"t{self._n}", instruction=instruction)
+        busy = self._serial is not None and bool(self.running)
+        task = VoiceTask(id=f"t{self._n}", instruction=instruction, status="queued" if busy else "running")
         self.tasks[task.id] = task
         task.future = asyncio.ensure_future(self._run(task))
         return task
@@ -573,7 +583,7 @@ class VoiceTaskManager:
 
     def cancel(self, task_id: str) -> Optional[VoiceTask]:
         task = self.get(task_id)
-        if task is None or task.status != "running":
+        if task is None or task.status not in ("running", "queued"):
             return task
         task.status = "cancelled"
         task.finished_at = time.time()
@@ -615,6 +625,25 @@ class VoiceTaskManager:
             logger.warning("voice task %s: reporting %s failed", task.id, kind, exc_info=True)
 
     async def _run(self, task: VoiceTask) -> None:
+        if task.status == "queued":
+            ahead = [t.id for t in self.tasks.values() if t.status == "running"]
+            await self._emit(task, "queued", ", ".join(ahead))
+        try:
+            if self._serial is None:
+                await self._run_now(task)
+            else:
+                async with self._serial:
+                    if task.status == "cancelled":
+                        return
+                    task.status = "running"
+                    task.started_at, task.started_mono = time.time(), time.monotonic()
+                    await self._run_now(task)
+        except asyncio.CancelledError:                  # cancelled while queued
+            task.status = "cancelled"
+            task.finished_at = task.finished_at or time.time()
+            await self._emit(task, "finished", "")
+
+    async def _run_now(self, task: VoiceTask) -> None:
         await self._emit(task, "started", task.instruction)
 
         def set_agent(agent: Any) -> None:
@@ -708,6 +737,7 @@ class RealtimeVoiceSession:
         self._allow_cache: Dict[int, tuple] = {}
         self._outage_notified = False
         self.last_barge_in: Optional[Dict[str, Any]] = None
+        self.last_speaker_id = 0                       # the allowed Discord user heard most recently
         self._last_cut: Optional[tuple] = None        # (when, ms it took) of the last playback cut
 
     # ── lifecycle ──
@@ -909,7 +939,9 @@ class RealtimeVoiceSession:
                 wake.clear()
                 now = time.monotonic()
                 while (item := self.inbound.take(now, self._allowed)) is not None:
-                    pcm48, arrivals = item
+                    pcm48, arrivals, heard = item
+                    if heard and heard[0]:
+                        self.last_speaker_id = heard[0]
                     if not await self._send_audio(pcm48):
                         return
                     done = time.monotonic()
@@ -1113,6 +1145,9 @@ class RealtimeVoiceSession:
     async def call_tool(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         if name == "computer_task":
             task = self.tasks.start(str(args.get("instruction") or ""))
+            if task.status == "queued":
+                return {"task_id": task.id, "status": "queued",
+                        "note": "Another task is using the computer; this one starts when it is done. Tell the user."}
             return {"task_id": task.id, "status": "started",
                     "note": "Runs in the background; updates will follow. Tell the user it has started."}
         if name == "task_status":
@@ -1133,6 +1168,10 @@ class RealtimeVoiceSession:
     async def task_event(self, task: VoiceTask, kind: str, text: str) -> None:
         """Called by the task manager (through the adapter) for task started / progress / finished."""
         now = time.monotonic()
+        if kind == "queued":
+            if self.cfg.mirror_to_text:
+                await self._notify(f"**[Voice task {task.id}]** queued behind {text}: {task.instruction[:500]}")
+            return
         if kind == "started":
             if self.cfg.mirror_to_text:
                 await self._notify(f"**[Voice task {task.id}]** started: {task.instruction[:500]}")

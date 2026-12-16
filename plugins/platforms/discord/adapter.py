@@ -3490,7 +3490,8 @@ class DiscordAdapter(BasePlatformAdapter):
             run_task = getattr(runner, "run_voice_realtime_task", None)
 
             async def task_runner(instruction, task_id, on_progress, set_agent):
-                return await run_task(self, guild_id, instruction, task_id, on_progress, set_agent)
+                return await run_task(self, guild_id, instruction, task_id, on_progress, set_agent,
+                                      speaker_id=self._voice_task_speaker(guild_id))
 
             async def on_event(task, kind, text):
                 session = self._voice_realtime.get(guild_id)
@@ -3506,6 +3507,22 @@ class DiscordAdapter(BasePlatformAdapter):
             self._voice_realtime_tasks[guild_id] = mgr
         mgr.max_tasks, mgr.timeout_s = cfg.max_tasks, cfg.task_timeout_s
         return mgr
+
+    def _voice_task_speaker(self, guild_id: int) -> int:
+        """The Discord user a voice task acts for: the allowed user heard last in the call, else the only
+        non-bot member of the voice channel. 0 when unknown."""
+        session = self._voice_realtime.get(guild_id)
+        uid = int(getattr(session, "last_speaker_id", 0) or 0)
+        if uid:
+            return uid
+        try:
+            vc = self._voice_clients.get(guild_id)
+            members = [m for m in (vc.channel.members if vc and vc.channel else []) if not m.bot]
+            if len(members) == 1:
+                return int(members[0].id)
+        except Exception:
+            pass
+        return 0
 
     async def _voice_text_notify(self, guild_id: int, text: str) -> None:
         text_ch_id = self._voice_text_channels.get(guild_id)

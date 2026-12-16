@@ -13326,15 +13326,32 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         task_id: str,
         on_progress,
         set_agent,
+        speaker_id: int = 0,
     ) -> str:
         """Run a background task asked for by voice (``voice.mode: realtime``).
 
         The Realtime voice model calls ``computer_task``; this runs Hermes'
-        normal agent loop (same model, toolsets and computer use as the linked
-        Discord text channel) and returns its final response.  Tool progress is
-        reported through ``on_progress(kind, text)`` and the agent is handed to
-        ``set_agent`` so the task can be interrupted.  Called from the event
-        loop; the agent runs in the gateway executor.
+        normal agent loop and returns its final response.  It acts as the
+        speaker in the linked Discord text channel, in that chat's own
+        context:
+
+        * **webtop / tool identity**: ``task_id`` is the text channel
+          session's id (the one the speaker's normal Discord chat uses), so
+          the webtop pool, browser and computer-use backends resolve to that
+          chat's existing container -- no new webtop per voice task, the same
+          logins, and the terminal's webtop-ownership guard sees it as the
+          same thread.  Every task of the call gets the same identity.
+        * **prompt**: the same session context prompt, channel prompt,
+          prefill, toolsets (+ ``computer_use``), memory and skills index as a
+          message in that chat.
+        * **transcript**: the task keeps its own session row
+          (``voice_<chat session>_<task>``) without the chat's session_key, so
+          it never writes into the chat's history or shows up as that chat's
+          session.
+
+        Tool progress is reported through ``on_progress(kind, text)``; the
+        agent is handed to ``set_agent`` so the task can be interrupted.
+        Called from the event loop; the agent runs in the gateway executor.
         """
         import uuid as _uuid
         from run_agent import AIAgent
@@ -13344,16 +13361,44 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         if source_data:
             source = SessionSource.from_dict(source_data)
         else:
+            chat_name = None
+            try:
+                ch = adapter._client.get_channel(int(text_ch_id)) if text_ch_id and adapter._client else None
+                chat_name = getattr(ch, "name", None)
+            except Exception:
+                pass
             source = SessionSource(
                 platform=Platform.DISCORD,
                 chat_id=str(text_ch_id or guild_id),
+                chat_name=chat_name,
                 user_id="voice",
                 user_name="voice",
                 chat_type="channel",
             )
+        if speaker_id:
+            source.user_id = str(speaker_id)
+            source.user_name = str(speaker_id)
+            try:
+                guild = adapter._client.get_guild(guild_id) if adapter._client else None
+                member = guild.get_member(int(speaker_id)) if guild else None
+                if member is not None:
+                    source.user_name = member.display_name
+            except Exception:
+                pass
+
+        # The chat's session: read-only lookup first (no auto-reset of the user's chat); created only when the
+        # channel has none yet, exactly as the next text message there would.
+        session_key = self._session_key_for_source(source)
+        chat_session_id = self.session_store.peek_session_id(session_key)
+        session_entry = self.session_store.lookup_by_session_id(chat_session_id) if chat_session_id else None
+        if session_entry is None:
+            session_entry = await self.async_session_store.get_or_create_session(source)
+            session_key, chat_session_id = session_entry.session_key, session_entry.session_id
+        context = build_session_context(source, self.config, session_entry)
 
         user_config = _load_gateway_config()
-        model, runtime_kwargs = self._resolve_session_agent_runtime(source=source, user_config=user_config)
+        model, runtime_kwargs = self._resolve_session_agent_runtime(
+            source=source, session_key=session_key, user_config=user_config)
         if not runtime_kwargs.get("api_key") and not runtime_kwargs.get("base_url"):
             raise RuntimeError("no provider credentials configured")
         platform_key = _platform_config_key(source.platform)
@@ -13365,11 +13410,18 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         disabled_toolsets = agent_cfg.get("disabled_toolsets") or None
         pr = self._provider_routing
         turn_route = self._resolve_turn_agent_config(instruction, model, runtime_kwargs)
-        prompt = (
-            "[This task was started by voice from a Discord voice call. Work autonomously; nobody can answer "
-            "questions until you are done. Finish with a short plain-text summary of the outcome (two or three "
-            "sentences, no markdown): it is read aloud.]\n\n" + instruction
-        )
+
+        redact_pii = bool((user_config.get("privacy") or {}).get("redact_pii", False))
+        ephemeral = build_session_context_prompt(context, redact_pii=redact_pii) or ""
+        channel_prompt = self._get_system_prompt_for_channel(
+            source.platform, source.chat_id or "",
+            thread_id=getattr(source, "thread_id", None), parent_id=getattr(source, "parent_chat_id", None))
+        if channel_prompt:
+            ephemeral = (ephemeral + "\n\n" + channel_prompt).strip()
+        ephemeral = (ephemeral + "\n\n[Voice task: started by voice from the Discord voice call linked to this "
+                     "channel. You share this chat's computer (webtop) and tools. Work autonomously; nobody can "
+                     "answer questions until you are done. Finish with a short plain-text summary of the outcome "
+                     "(two or three sentences, no markdown): it is read aloud.]").strip()
 
         def progress(event_type: str, tool_name: str = None, preview: str = None, args: dict = None, **kwargs):
             try:
@@ -13394,6 +13446,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 verbose_logging=False,
                 enabled_toolsets=enabled_toolsets,
                 disabled_toolsets=disabled_toolsets,
+                ephemeral_system_prompt=ephemeral or None,
+                prefill_messages=getattr(self, "_prefill_messages", None) or None,
                 reasoning_config=self._resolve_session_reasoning_config(source=source),
                 service_tier=self._load_service_tier(),
                 request_overrides=turn_route.get("request_overrides"),
@@ -13403,7 +13457,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 provider_sort=pr.get("sort"),
                 provider_require_parameters=pr.get("require_parameters", False),
                 provider_data_collection=pr.get("data_collection"),
-                session_id=f"voice_{task_id}_{_uuid.uuid4().hex[:8]}",
+                session_id=f"voice_{chat_session_id}_{task_id}_{_uuid.uuid4().hex[:6]}",
                 platform=platform_key,
                 user_id=source.user_id,
                 user_id_alt=source.user_id_alt,
@@ -13418,13 +13472,19 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             )
             set_agent(agent)
             try:
-                return agent.run_conversation(user_message=prompt, task_id=f"voice_{task_id}")
+                # task_id = the chat session's id: its webtop, browser and computer-use backend
+                return agent.run_conversation(user_message=instruction, task_id=chat_session_id)
             finally:
                 set_agent(None)
                 self._cleanup_agent_resources(agent)
 
-        logger.info("Voice task %s started: %s", task_id, instruction[:200])
-        result = await self._run_in_executor_with_context(run_sync)
+        logger.info("Voice task %s started (chat session %s, key %s): %s",
+                    task_id, chat_session_id, session_key, instruction[:200])
+        tokens = self._set_session_env(context)
+        try:
+            result = await self._run_in_executor_with_context(run_sync)
+        finally:
+            self._clear_session_env(tokens)
         response = (result or {}).get("final_response") or ""
         if not response and result and result.get("error"):
             raise RuntimeError(str(result["error"]))

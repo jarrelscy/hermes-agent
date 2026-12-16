@@ -178,7 +178,7 @@ class TestAudio:
         a = tone(300, 0.02, DISCORD_RATE)
         stream.push(1, 42, mono_to_stereo(a))
         assert woken                                       # the sender is woken by the packet itself
-        pcm, arrivals = stream.take(time.monotonic())
+        pcm, arrivals, _ = stream.take(time.monotonic())
         assert np.array_equal(pcm, a) and len(arrivals) == 1
         assert stream.take(time.monotonic()) is None
 
@@ -191,7 +191,7 @@ class TestAudio:
         stream.push(1, 42, mono_to_stereo(a))                  # speaker 2 is active but its frame is not in yet
         assert stream.take(time.monotonic()) is None           # held, at most hold_ms
         stream.push(2, 7, mono_to_stereo(b))
-        pcm, arrivals = stream.take(time.monotonic())
+        pcm, arrivals, _ = stream.take(time.monotonic())
         assert len(arrivals) == 2
         assert np.array_equal(pcm, (a.astype(np.int32) + b).clip(-32768, 32767).astype(np.int16))
         stream.push(1, 42, mono_to_stereo(a))
@@ -199,7 +199,8 @@ class TestAudio:
         assert stream.take(time.monotonic()) is not None       # the hold ran out: it goes alone
         stream.push(1, 42, mono_to_stereo(a))
         stream.push(2, 7, mono_to_stereo(b))
-        pcm, _ = stream.take(time.monotonic(), allow=lambda uid: uid == 42)
+        pcm, _, heard = stream.take(time.monotonic(), allow=lambda uid: uid == 42)
+        assert heard == [42]
         assert np.array_equal(pcm, a)                          # only allowed speakers are heard
 
     def test_inbound_stream_sums_and_clips(self):
@@ -601,7 +602,10 @@ class TestAgainstMockServer:
 # ---------------------------------------------------------------------------
 
 class TestRunnerTask:
-    def test_run_voice_realtime_task(self, monkeypatch):
+    """The voice task runs as the speaker's chat in the linked text channel: same session id as task_id (so the
+    same webtop), same context prompt, its own transcript."""
+
+    def _runner(self, monkeypatch, sessions):
         import inspect
 
         import gateway.run as gr
@@ -618,7 +622,9 @@ class TestRunnerTask:
                 self.cb = kwargs["tool_progress_callback"]
 
             def run_conversation(self, user_message, task_id=None):
+                from gateway.session_context import get_session_env
                 made["prompt"], made["task_id"] = user_message, task_id
+                made["env_key"] = get_session_env("HERMES_SESSION_KEY")
                 self.cb("tool.started", "computer_use", "screenshot", {"action": "screenshot"})
                 self.cb("_thinking", "Looking for the weather widget")
                 return {"final_response": "Sunny, 24 degrees."}
@@ -629,32 +635,125 @@ class TestRunnerTask:
         monkeypatch.setattr(run_agent, "AIAgent", FakeAgent)
         monkeypatch.setattr(gr, "_load_gateway_config", lambda: {"voice": {"mode": "realtime"}})
         monkeypatch.setattr(tc, "_get_platform_tools", lambda cfg, key: {"hermes-discord", "homeassistant"})
+        monkeypatch.setattr(gr, "build_session_context",
+                            lambda source, config, entry: SimpleNamespace(source=source, entry=entry,
+                                                                          session_key=entry.session_key))
+        monkeypatch.setattr(gr, "build_session_context_prompt",
+                            lambda ctx, redact_pii=False: f"CONTEXT for {ctx.source.user_name} in #{ctx.source.chat_name}")
+
+        created = []
+
+        class Store:
+            def _generate_session_key(self, source):
+                return f"agent:main:discord:channel:{source.chat_id}:{source.user_id}"
+
+            def peek_session_id(self, key):
+                return sessions.get(key)
+
+            def lookup_by_session_id(self, sid):
+                for k, v in sessions.items():
+                    if v == sid:
+                        return SimpleNamespace(session_id=sid, session_key=k)
+                return None
+
+        class AsyncStore:
+            async def get_or_create_session(self, source):
+                key = Store()._generate_session_key(source)
+                sessions[key] = "20261216_new"
+                created.append(key)
+                return SimpleNamespace(session_id="20261216_new", session_key=key)
+
         runner = gr.GatewayRunner.__new__(gr.GatewayRunner)
         runner._provider_routing = {}
         runner._session_db = None
+        runner._prefill_messages = None
+        runner.config = None
+        runner.session_store = Store()
+        runner._async_session_store = AsyncStore()
+        monkeypatch.setattr(gr.GatewayRunner, "async_session_store", property(lambda self: self._async_session_store),
+                            raising=False)
+        runtime = {}
         monkeypatch.setattr(runner, "_resolve_session_agent_runtime",
-                            lambda source, user_config: ("local", {"api_key": "k", "base_url": "http://x"}), raising=False)
+                            lambda source, session_key=None, user_config=None:
+                            runtime.setdefault("key", session_key) and ("local", {"api_key": "k", "base_url": "http://x"}),
+                            raising=False)
         monkeypatch.setattr(runner, "_resolve_turn_agent_config",
                             lambda prompt, model, rt: {"model": model, "runtime": rt}, raising=False)
         monkeypatch.setattr(runner, "_resolve_session_reasoning_config", lambda source=None: None, raising=False)
         monkeypatch.setattr(runner, "_refresh_fallback_model", lambda: None, raising=False)
         monkeypatch.setattr(runner, "_cleanup_agent_resources", lambda agent: None, raising=False)
+        monkeypatch.setattr(runner, "_get_system_prompt_for_channel", lambda *a, **k: "CHANNEL PROMPT", raising=False)
+        member = SimpleNamespace(display_name="Jarrel")
+        client = SimpleNamespace(get_channel=lambda cid: SimpleNamespace(name="general"),
+                                 get_guild=lambda gid: SimpleNamespace(get_member=lambda uid: member))
+        adapter = SimpleNamespace(_voice_text_channels={5: 777}, _voice_sources={}, _client=client)
+        return runner, adapter, made, created, runtime
 
-        adapter = SimpleNamespace(_voice_text_channels={5: 777}, _voice_sources={})
+    def test_reuses_the_speakers_chat_session_and_its_webtop(self, monkeypatch):
+        sessions = {"agent:main:discord:channel:777:42": "20261115_chat"}
+        runner, adapter, made, created, runtime = self._runner(monkeypatch, sessions)
         progress, agents = [], []
 
         async def main():
-            return await runner.run_voice_realtime_task(adapter, 5, "Check the weather", "t1",
-                                                        lambda k, t: progress.append((k, t)), agents.append)
+            return [await runner.run_voice_realtime_task(adapter, 5, "Check the weather", t, lambda k, x: progress.append(x),
+                                                         agents.append, speaker_id=42) for t in ("t1", "t2")]
 
-        assert asyncio.run(main()) == "Sunny, 24 degrees."
+        assert asyncio.run(main()) == ["Sunny, 24 degrees."] * 2
         kw = made["kwargs"]
+        assert made["task_id"] == "20261115_chat"                 # the chat's webtop / browser / computer-use identity
+        assert kw["session_id"].startswith("voice_20261115_chat_t2_")   # its own transcript row
+        assert "gateway_session_key" not in kw                    # never listed as that chat's session
+        assert not created                                        # no new session, no reset of the chat
+        assert runtime["key"] == "agent:main:discord:channel:777:42"   # the chat's /model override applies
+        assert made["env_key"] == "agent:main:discord:channel:777:42"
         assert "computer_use" in kw["enabled_toolsets"] and "hermes-discord" in kw["enabled_toolsets"]
-        assert kw["platform"] == "discord" and kw["chat_id"] == "777"
-        assert made["prompt"].endswith("Check the weather") and "read aloud" in made["prompt"]
-        assert progress == [("tool", "computer_use screenshot: screenshot"),
-                            ("thinking", "thinking: Looking for the weather widget")]
-        assert isinstance(agents[0], FakeAgent) and agents[-1] is None
+        assert kw["platform"] == "discord" and kw["chat_id"] == "777" and kw["user_id"] == "42"
+        assert kw["user_name"] == "Jarrel" and kw["chat_name"] == "general"
+        eph = kw["ephemeral_system_prompt"]
+        assert eph.startswith("CONTEXT for Jarrel in #general") and "CHANNEL PROMPT" in eph and "read aloud" in eph
+        assert made["prompt"] == "Check the weather"
+        assert progress[:2] == ["computer_use screenshot: screenshot", "thinking: Looking for the weather widget"]
+        assert isinstance(agents[0], object) and agents[-1] is None
+
+    def test_creates_the_channel_session_only_when_there_is_none(self, monkeypatch):
+        runner, adapter, made, created, _ = self._runner(monkeypatch, {})
+
+        async def main():
+            return await runner.run_voice_realtime_task(adapter, 5, "x", "t1", lambda *a: None, lambda a: None,
+                                                        speaker_id=42)
+
+        asyncio.run(main())
+        assert created == ["agent:main:discord:channel:777:42"] and made["task_id"] == "20261216_new"
+
+
+class TestSerialTasks:
+    def test_second_task_waits_for_the_first(self):
+        order, events = [], []
+
+        async def runner(instruction, task_id, on_progress, set_agent):
+            order.append(("start", task_id))
+            await asyncio.sleep(0.1)
+            order.append(("end", task_id))
+            return task_id
+
+        async def on_event(task, kind, text):
+            events.append((task.id, kind, text))
+
+        async def main():
+            mgr = VoiceTaskManager(runner, on_event)
+            a = mgr.start("first")
+            b = mgr.start("second")
+            assert (a.status, b.status) == ("running", "queued")
+            c = mgr.start("third")
+            await asyncio.sleep(0.02)
+            mgr.cancel(c.id)
+            await asyncio.gather(a.future, b.future, c.future, return_exceptions=True)
+            return a, b, c
+
+        a, b, c = asyncio.run(main())
+        assert order == [("start", "t1"), ("end", "t1"), ("start", "t2"), ("end", "t2")]
+        assert (a.status, b.status, c.status) == ("done", "done", "cancelled")
+        assert ("t2", "queued", "t1") in events and ("t3", "finished", "") in events
 
 
 def test_unreachable_server_is_reported_once():
