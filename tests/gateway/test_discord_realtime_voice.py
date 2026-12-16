@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,7 +28,7 @@ from plugins.platforms.discord.realtime_voice import (
     FRAME_BYTES,
     NOTE_PREFIX,
     SILENCE_FRAME,
-    InboundMixer,
+    InboundStream,
     RealtimeVoiceConfig,
     RealtimeVoiceSession,
     Resampler,
@@ -39,7 +40,7 @@ from plugins.platforms.discord.realtime_voice import (
 )
 
 sys.path.insert(0, str(Path(__file__).parent))
-from realtime_mock_server import MockRealtimeServer  # noqa: E402
+from realtime_mock_server import MockGatewayRelay, MockRealtimeServer  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -70,28 +71,37 @@ class FakeDiscord:
         self.played: list[tuple[float, bytes]] = []
         self._talk: list[np.ndarray] = []
         self._tasks: list[asyncio.Task] = []
+        self.pushed: list[tuple[float, float]] = []          # (time pushed, frame rms)
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
 
     def start(self) -> None:
-        self._tasks = [asyncio.ensure_future(self._player()), asyncio.ensure_future(self._mic())]
+        self._tasks = [asyncio.ensure_future(self._player())]
+        self._thread = threading.Thread(target=self._mic, daemon=True)     # discord.py's socket-reader thread
+        self._thread.start()
 
     async def stop(self) -> None:
+        self._stop.set()
         for t in self._tasks:
             t.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
+        if self._thread is not None:
+            self._thread.join(1)
 
     def say(self, hz: float, seconds: float) -> None:
         self._talk.append(tone(hz, seconds, DISCORD_RATE, 0.4))
 
-    async def _mic(self) -> None:
+    def _mic(self) -> None:
         t0, n = time.monotonic(), 0
-        while True:
+        while not self._stop.is_set():
             n += 1
-            await asyncio.sleep(max(0.0, t0 + n * 0.02 - time.monotonic()))
-            if self._talk:
+            time.sleep(max(0.0, t0 + n * 0.02 - time.monotonic()))
+            if self._talk:                              # Discord sends packets only while someone talks
                 pcm = self._talk[0]
                 frame, self._talk[0] = pcm[:960], pcm[960:]
                 if not len(self._talk[0]):
                     self._talk.pop(0)
+                self.pushed.append((time.monotonic(), rms(frame)))
                 self.session.push_user_audio(1234, 42, mono_to_stereo(frame))
 
     async def _player(self) -> None:
@@ -114,7 +124,8 @@ async def wait_for(cond, timeout: float = 10.0, step: float = 0.02) -> None:
         await asyncio.sleep(step)
 
 
-def make_session(server: MockRealtimeServer, runner=None, rate: int = 24000, **cfg):
+def make_session(server, runner=None, rate: int = 24000, **cfg):
+    cfg.setdefault("api_key_env", "")
     config = RealtimeVoiceConfig(url=server.url, sample_rate=rate, **cfg)
     source = StreamingAudioSource()
     notes: list[str] = []
@@ -160,27 +171,43 @@ class TestAudio:
         x = tone(300, 0.05, DISCORD_RATE)
         assert np.array_equal(Resampler(DISCORD_RATE, DISCORD_RATE).process(x), x)
 
-    def test_inbound_mixer_jitter_buffer_and_mixing(self):
-        mix = InboundMixer(jitter_ms=60)
+    def test_inbound_stream_forwards_a_single_speaker_at_once(self):
+        stream = InboundStream(hold_ms=15)
+        woken = []
+        stream.wake = lambda: woken.append(1)
         a = tone(300, 0.02, DISCORD_RATE)
-        mix.push(1, 42, mono_to_stereo(a))
-        assert rms(mix.pull(960)) == 0                     # 20 ms buffered, under the 60 ms jitter buffer
-        mix.push(1, 42, mono_to_stereo(a))
-        mix.push(1, 42, mono_to_stereo(a))
-        out = mix.pull(960)
-        assert np.array_equal(out, a)                      # primed: the oldest frame comes out first
-        mix.push(2, 7, mono_to_stereo(a) * 3)              # a second speaker, who is not allowed
-        for _ in range(3):
-            mix.push(2, 7, mono_to_stereo(a))
-        out = mix.pull(960, allow=lambda uid: uid == 42)
-        assert np.array_equal(out, a)                      # only speaker 42 is heard
+        stream.push(1, 42, mono_to_stereo(a))
+        assert woken                                       # the sender is woken by the packet itself
+        pcm, arrivals = stream.take(time.monotonic())
+        assert np.array_equal(pcm, a) and len(arrivals) == 1
+        assert stream.take(time.monotonic()) is None
 
-    def test_inbound_mixer_sums_and_clips(self):
-        mix = InboundMixer(jitter_ms=20)
+    def test_inbound_stream_mixes_overlapping_speakers(self):
+        stream = InboundStream(hold_ms=15)
+        a, b = tone(300, 0.02, DISCORD_RATE), tone(500, 0.02, DISCORD_RATE)
+        stream.push(1, 42, mono_to_stereo(a))
+        stream.push(2, 7, mono_to_stereo(b))
+        assert stream.take(time.monotonic()) is not None       # both had a frame: no waiting
+        stream.push(1, 42, mono_to_stereo(a))                  # speaker 2 is active but its frame is not in yet
+        assert stream.take(time.monotonic()) is None           # held, at most hold_ms
+        stream.push(2, 7, mono_to_stereo(b))
+        pcm, arrivals = stream.take(time.monotonic())
+        assert len(arrivals) == 2
+        assert np.array_equal(pcm, (a.astype(np.int32) + b).clip(-32768, 32767).astype(np.int16))
+        stream.push(1, 42, mono_to_stereo(a))
+        time.sleep(0.02)
+        assert stream.take(time.monotonic()) is not None       # the hold ran out: it goes alone
+        stream.push(1, 42, mono_to_stereo(a))
+        stream.push(2, 7, mono_to_stereo(b))
+        pcm, _ = stream.take(time.monotonic(), allow=lambda uid: uid == 42)
+        assert np.array_equal(pcm, a)                          # only allowed speakers are heard
+
+    def test_inbound_stream_sums_and_clips(self):
+        stream = InboundStream()
         loud = np.full(960, 30000, dtype=np.int16)
-        mix.push(1, 1, mono_to_stereo(loud))
-        mix.push(2, 2, mono_to_stereo(loud))
-        assert mix.pull(960).max() == 32767
+        stream.push(1, 1, mono_to_stereo(loud))
+        stream.push(2, 2, mono_to_stereo(loud))
+        assert stream.take(time.monotonic())[0].max() == 32767
 
     def test_streaming_source(self):
         src = StreamingAudioSource()
@@ -437,8 +464,8 @@ class TestAgainstMockServer:
             interrupted_at = {}
             original = session._interrupted
 
-            async def spy():
-                await original()
+            async def spy(event=None):
+                await original(event)
                 interrupted_at.setdefault("t", time.monotonic())
             session._interrupted = spy
             await session.start()
@@ -642,3 +669,153 @@ def test_unreachable_server_is_reported_once():
 
     notes = asyncio.run(main())
     assert len(notes) == 1 and "not reachable" in notes[0]
+
+
+# ---------------------------------------------------------------------------
+# through the gateway relay (:8030): auth, streaming, latency
+# ---------------------------------------------------------------------------
+
+SECRET = "sk-test-not-a-real-key-123"
+
+
+class TestApiKey:
+    def test_env_then_file(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("VLLM_API_KEY", raising=False)
+        assert RealtimeVoiceConfig().api_key() == ""
+        bare = tmp_path / "key"
+        bare.write_text(SECRET + "\n")
+        assert RealtimeVoiceConfig(api_key_file=str(bare)).api_key() == SECRET
+        dotenv = tmp_path / ".env"
+        dotenv.write_text(f"# comment\nOTHER=x\nexport VLLM_API_KEY='{SECRET}'\nHA_TOKEN=y\n")
+        assert RealtimeVoiceConfig(api_key_file=str(dotenv)).api_key() == SECRET
+        monkeypatch.setenv("VLLM_API_KEY", "from-env")
+        assert RealtimeVoiceConfig(api_key_file=str(dotenv)).api_key() == "from-env"
+
+    def test_default_url_is_the_gateway_relay(self):
+        assert RealtimeVoiceConfig().url == "ws://127.0.0.1:8030/v1/realtime"
+        assert RealtimeVoiceConfig.from_voice_config({"mode": "realtime"}).url.endswith(":8030/v1/realtime")
+
+
+def test_relay_rejects_a_missing_key_and_the_key_is_never_logged(tmp_path, caplog):
+    import logging
+
+    async def main():
+        server = await MockRealtimeServer().start()
+        relay = await MockGatewayRelay(server.url, SECRET).start()
+        bad, _, _, notes = make_session(relay, reconnect_min_s=5)
+        await bad.start()
+        await wait_for(lambda: relay.rejected, 5)
+        await bad.stop()
+        keyfile = tmp_path / ".env"
+        keyfile.write_text(f"VLLM_API_KEY={SECRET}\n")
+        good, _, _, _ = make_session(relay, api_key_env="VLLM_API_KEY", api_key_file=str(keyfile))
+        await good.start()
+        await wait_for(good.connected.is_set, 5)
+        await wait_for(lambda: server.sent("session.update"), 5)
+        await good.stop()
+        await relay.stop()
+        await server.stop()
+        return notes
+
+    with caplog.at_level(logging.DEBUG):
+        notes = asyncio.run(asyncio.wait_for(main(), 30))
+    assert notes and "not reachable" in notes[0]
+    assert SECRET not in caplog.text and all(SECRET not in n for n in notes)
+
+
+class TestStreamingThroughRelay:
+    def test_audio_is_streamed_as_it_arrives(self, tmp_path, monkeypatch):
+        """Discord frames reach the relay (where STREAM_AUDIO tees them into the encoder) within a few ms, in
+        20-40 ms appends, with silence filling the gaps so the stream keeps pace with real time."""
+        monkeypatch.setenv("VLLM_API_KEY", SECRET)
+
+        async def main():
+            server = await MockRealtimeServer(replies=[[("say", 0.6, "Sure.")]]).start()
+            relay = await MockGatewayRelay(server.url, SECRET).start()
+            session, source, _, notes = make_session(relay, rate=24000, api_key_env="VLLM_API_KEY", debug=True)
+            discord = FakeDiscord(session, source)
+            await session.start()
+            await wait_for(session.connected.is_set, 5)
+            discord.start()
+            t0 = time.monotonic()
+            await asyncio.sleep(1.0)                                  # silence first: Discord sends nothing
+            discord.say(300, 1.0)
+            await wait_for(lambda: session.turns, 10)
+            await asyncio.sleep(0.5)
+            elapsed = time.monotonic() - t0
+            await discord.stop()
+            await session.stop()
+            await relay.stop()
+            await server.stop()
+            return session, relay, discord, notes, t0, elapsed
+
+        session, relay, discord, notes, t0, elapsed = asyncio.run(asyncio.wait_for(main(), 60))
+        rate = relay.rate
+        appends = [(t, n, lvl) for t, n, lvl in relay.appends if t >= t0]
+        sizes_ms = [n * 1000 / rate for _, n, _ in appends]
+        assert max(sizes_ms) <= 40.0 + 1e-6 and min(sizes_ms) >= 20.0 - 1e-6
+        # continuity: the stream keeps pace with real time, silence included
+        total = sum(n for _, n, _ in appends) / rate
+        assert abs(total - elapsed) < 0.15, (total, elapsed)
+        gaps = np.diff([t for t, _, _ in appends])
+        assert gaps.max() < 0.1
+        # latency: a frame pushed by the socket thread is on the relay within 60 ms (per frame, matched in order)
+        speech_pushes = [t for t, level in discord.pushed if level > 1000]
+        speech_arrivals = [t for t, _, level in appends if level > 1000]
+        assert len(speech_arrivals) >= len(speech_pushes) - 1
+        delays = np.array([a - p for p, a in zip(speech_pushes, speech_arrivals)]) * 1000
+        assert np.percentile(delays, 95) < 60, delays
+        sp = session.send_latency.summary()
+        assert sp["n"] >= 40 and sp["p95"] < 60, sp
+        # per-turn latency record, logged and posted in debug mode
+        turn = session.turns[0]
+        for key in ("speech_end_to_stopped_ms", "stopped_to_first_delta_ms", "first_delta_to_played_ms",
+                    "speech_end_to_played_ms"):
+            assert turn[key] is not None and turn[key] >= 0, (key, turn)
+        assert turn["first_delta_to_played_ms"] <= 40
+        assert any(n.startswith("**[Voice latency]** turn 1") for n in notes)
+        print(f"\npush->relay ms p50 {np.percentile(delays, 50):.1f} p95 {np.percentile(delays, 95):.1f} "
+              f"max {delays.max():.1f}; send path {sp}; appends {min(sizes_ms):.0f}-{max(sizes_ms):.0f} ms, "
+              f"max gap {gaps.max() * 1000:.0f} ms; stream {total:.2f} s vs wall {elapsed:.2f} s; turn {turn}")
+
+    def test_barge_in_cuts_within_one_frame_and_leaks_nothing(self):
+        async def main():
+            server = await MockRealtimeServer(replies=[[("say", 4.0, "A long story.")],
+                                                       [("say", 0.3, "Sure.")]]).start()
+            session, source, _, _ = make_session(server)
+            discord = FakeDiscord(session, source)
+            cut_at = {}
+            original = source.clear
+
+            def spy_clear():
+                n = original()
+                if n:
+                    cut_at.setdefault("t", time.monotonic())
+                return n
+            source.clear = spy_clear
+            await session.start()
+            await wait_for(session.connected.is_set)
+            discord.start()
+            discord.say(300, 0.5)
+            await wait_for(lambda: len(discord.audible()) > 1.0 * DISCORD_RATE, 10)
+            discord.say(300, 0.6)
+            await wait_for(lambda: "t" in cut_at, 5)
+            await wait_for(lambda: len(server.emitted("response.created")) >= 2, 5)
+            await asyncio.sleep(0.8)
+            await discord.stop()
+            await session.stop()
+            await server.stop()
+            return server, discord, session, cut_at["t"]
+
+        server, discord, session, t_cut = asyncio.run(asyncio.wait_for(main(), 60))
+        started_rx = [e for e in server.emitted("input_audio_buffer.speech_started")][-1]["_t"]
+        # the cut happens on the first of response.done(cancelled) / speech_started, i.e. no later than the latter
+        # reaches us (localhost: < 5 ms after the server sent it)
+        assert t_cut - started_rx < 0.005
+        # every frame the player reads after the cut, until the next reply starts, is silence: at most the frame
+        # already handed to the encoder (20 ms) goes out
+        next_reply = server.emitted("response.created")[-1]["_t"]
+        after = [(t, f) for t, f in discord.played if t_cut < t < next_reply]
+        assert after and all(f == SILENCE_FRAME for _, f in after)
+        assert session.last_barge_in["playback_cut_ms"] is not None
+        assert session.last_barge_in["playback_cut_ms"] < 5

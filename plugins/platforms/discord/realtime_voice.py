@@ -27,14 +27,24 @@ Configuration (``~/.hermes/config.yaml``; read on every voice join)::
 
     voice:
       mode: realtime                      # unset / anything else: the Whisper + TTS pipeline
-      realtime_url: ws://127.0.0.1:8795/v1/realtime
+      realtime_url: ws://127.0.0.1:8030/v1/realtime   # the default: the voice-stack gateway relay
+                                          # (STREAM_AUDIO tees the audio into its encoder); :8795 = fish_duplex direct
       realtime:                           # all optional; see RealtimeVoiceConfig for the rest
+        api_key_env: VLLM_API_KEY         # Authorization: Bearer <key>, from this env var ...
+        api_key_file: /path/to/.env       # ... or this file (just the key, or a dotenv with the line above)
         sample_rate: 48000                # 24000 for a server that only takes 24 kHz
+        debug: false                      # true: per-turn latency posted to the linked text channel
         instructions_file: ~/.hermes/voice_instructions.txt
         progress_interval_s: 30           # silent progress notes per task, at most this often
         progress_speak_interval_s: 90     # spoken progress, at most this often (0 = only results)
         mirror_to_text: true              # task start / result in the linked text channel
         task_toolsets: [hermes-discord]   # default: the Discord platform toolsets (+ computer_use)
+
+Latency: each decoded Discord frame is sent on the WebSocket as soon as it is
+decoded (20 ms appends, no jitter buffer; measured ~1-2 ms to the relay on
+localhost), silence fills the gaps, and every turn logs
+``realtime turn N latency: {...}`` (speech end -> ATD ``speech_stopped`` ->
+first audio delta -> first frame played).
 """
 
 from __future__ import annotations
@@ -72,7 +82,7 @@ FRAME_SAMPLES = 960                                   # 20 ms at 48 kHz
 FRAME_BYTES = FRAME_SAMPLES * DISCORD_CHANNELS * 2    # 3840
 SILENCE_FRAME = b"\x00" * FRAME_BYTES
 
-DEFAULT_URL = "ws://127.0.0.1:8795/v1/realtime"
+DEFAULT_URL = "ws://127.0.0.1:8030/v1/realtime"     # the voice-stack gateway relay in front of fish_duplex
 NOTE_PREFIX = "[Task update]"
 
 DEFAULT_INSTRUCTIONS = (
@@ -145,11 +155,16 @@ TOOLS: List[Dict[str, Any]] = [
 class RealtimeVoiceConfig:
     url: str = DEFAULT_URL
     sample_rate: int = 48000            # wire rate; fish_duplex takes 8000..48000, OpenAI only 24000
-    chunk_ms: int = 40                  # audio per input_audio_buffer.append
-    jitter_ms: int = 60                 # per-speaker buffer before their audio is used
+    hold_ms: int = 15                   # with several speakers: how long a frame waits for the others' frames
+    silence_fill_ms: int = 40           # nobody talking: silence is sent once the stream lags real time by this
     instructions: str = DEFAULT_INSTRUCTIONS
     voice: Optional[str] = None
-    api_key_env: str = ""               # env var holding a bearer token, if the server wants one
+    # The bearer token for the server (the gateway relay wants the DeepSeek API key): the env var
+    # ``api_key_env``, else ``api_key_file`` (a file with just the key, or a dotenv file with an
+    # ``<api_key_env>=...`` line). Never logged.
+    api_key_env: str = "VLLM_API_KEY"
+    api_key_file: str = ""
+    debug: bool = False                 # post per-turn latency to the linked text channel
     note_role: str = "user"             # role of injected task notes ("user" or "system")
     progress_interval_s: float = 30.0   # silent progress notes, at most this often per task
     progress_speak_interval_s: float = 90.0  # spoken progress, at most this often per task (0 = never)
@@ -198,8 +213,32 @@ class RealtimeVoiceConfig:
         if DISCORD_RATE % cfg.sample_rate:
             logger.warning("voice.realtime.sample_rate %d does not divide 48000; using 24000", cfg.sample_rate)
             cfg.sample_rate = 24000
-        cfg.chunk_ms = max(10, min(200, cfg.chunk_ms))
+        cfg.hold_ms = max(0, min(60, cfg.hold_ms))
+        cfg.silence_fill_ms = max(20, min(200, cfg.silence_fill_ms))
         return cfg
+
+    def api_key(self) -> str:
+        """The bearer token, or "" (no Authorization header). Never log the result."""
+        if self.api_key_env and os.environ.get(self.api_key_env):
+            return os.environ[self.api_key_env].strip()
+        if not self.api_key_file:
+            return ""
+        try:
+            with open(os.path.expanduser(self.api_key_file), encoding="utf-8") as fh:
+                text = fh.read()
+        except OSError as exc:
+            logger.warning("voice.realtime.api_key_file: cannot read %s (%s)", self.api_key_file,
+                           type(exc).__name__)
+            return ""
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        if len(lines) == 1 and "=" not in lines[0]:
+            return lines[0]
+        for ln in lines:
+            name, sep, value = ln.removeprefix("export ").partition("=")
+            if sep and name.strip() == self.api_key_env:
+                return value.strip().strip("\"'")
+        logger.warning("voice.realtime.api_key_file %s has no %s line", self.api_key_file, self.api_key_env)
+        return ""
 
 
 def realtime_mode_enabled(voice_cfg: Optional[dict]) -> bool:
@@ -272,60 +311,104 @@ class Resampler:
         return np.clip(np.round(y), -32768, 32767).astype(np.int16)
 
 
-class InboundMixer:
-    """The channel's audio, as one continuous 48 kHz mono stream.
+class InboundStream:
+    """The channel's audio, forwarded as it arrives.
 
-    ``push`` runs on discord.py's socket-reader thread, ``pull`` on the event
-    loop.  Each speaker gets a small jitter buffer: their audio is used once
-    ``jitter_ms`` of it has arrived, so network jitter does not chop words into
-    pieces; a speaker who runs dry is waited for again.  Speakers are summed.
+    ``push`` runs on discord.py's socket-reader thread for every decoded 20 ms
+    frame and wakes the sender at once; ``take`` (event loop) hands out the
+    next frame to send.  There is no jitter buffer: one speaker's frame goes out
+    the moment it is decoded.  With several people talking, a frame waits at
+    most ``hold_ms`` for the other active speakers' frames of the same period so
+    they can be mixed rather than sent one after the other (which would stretch
+    the server's clock).  Silence between packets is not buffered here; the
+    sender fills it in (see ``RealtimeVoiceSession._pump_audio``).
     """
 
-    def __init__(self, jitter_ms: int = 60, max_ms: int = 1000) -> None:
+    ACTIVE_S = 0.1                     # a speaker whose last packet is younger than this is "talking"
+
+    def __init__(self, hold_ms: int = 15, max_ms: int = 500) -> None:
         self._lock = threading.Lock()
-        self._bufs: Dict[int, bytearray] = {}
+        self._q: Dict[int, collections.deque] = {}
+        self._last: Dict[int, float] = {}
         self._users: Dict[int, int] = {}
-        self._primed: Dict[int, bool] = {}
-        self._jitter = DISCORD_RATE * jitter_ms // 1000 * 2       # bytes of mono int16
-        self._max = DISCORD_RATE * max_ms // 1000 * 2
+        self._hold = hold_ms / 1000
+        self._max_frames = max(1, max_ms // 20)
+        self.wake: Optional[Callable[[], None]] = None     # thread-safe; set by the sender
         self.frames_in = 0
+        self.last_arrival = 0.0                            # the latest frame from anyone
+        self.utterance_start = 0.0                         # first frame after a gap of 300 ms or more
 
     def push(self, key: int, user_id: int, pcm_stereo: bytes) -> None:
-        mono = stereo_to_mono(pcm_stereo).tobytes()
+        now = time.monotonic()
+        mono = stereo_to_mono(pcm_stereo)
         with self._lock:
-            buf = self._bufs.setdefault(key, bytearray())
-            buf.extend(mono)
-            if len(buf) > self._max:                  # a stalled consumer must not build up latency
-                del buf[: len(buf) - self._max]
+            q = self._q.setdefault(key, collections.deque())
+            q.append((now, mono))
+            while len(q) > self._max_frames:              # a stalled consumer must not build up latency
+                q.popleft()
+            self._last[key] = now
             if user_id:
                 self._users[key] = user_id
+            if now - self.last_arrival >= 0.3:
+                self.utterance_start = now
+            self.last_arrival = now
             self.frames_in += 1
+        wake = self.wake
+        if wake is not None:
+            wake()
 
-    def pull(self, n: int, allow: Optional[Callable[[int], bool]] = None):
-        np = _np()
-        acc = np.zeros(n, dtype=np.int32)
-        want = n * 2
+    def queued(self) -> bool:
         with self._lock:
-            for key, buf in list(self._bufs.items()):
-                if not self._primed.get(key):
-                    if len(buf) < self._jitter:
-                        continue
-                    self._primed[key] = True
-                take = bytes(buf[:want])
-                del buf[:want]
-                if len(buf) == 0 and len(take) < want:
-                    self._primed[key] = False
-                uid = self._users.get(key, 0)
-                if allow is not None and not allow(uid):
-                    continue
-                part = np.frombuffer(take, dtype="<i2")
-                acc[: len(part)] += part
-        return np.clip(acc, -32768, 32767).astype(np.int16)
+            return any(self._q.values())
+
+    def next_deadline(self) -> Optional[float]:
+        """When the oldest held frame must go out regardless of the other speakers."""
+        with self._lock:
+            heads = [q[0][0] for q in self._q.values() if q]
+        return min(heads) + self._hold if heads else None
+
+    def take(self, now: float, allow: Optional[Callable[[int], bool]] = None):
+        """``(mono 48 kHz int16, [arrival times])`` of one frame period, or None if nothing may go out yet."""
+        np = _np()
+        with self._lock:
+            ready = [k for k, q in self._q.items() if q]
+            if not ready:
+                return None
+            oldest = min(self._q[k][0][0] for k in ready)
+            waiting_for = [k for k, t in self._last.items()
+                           if k not in ready and now - t < self.ACTIVE_S and t < oldest + 0.02]
+            if waiting_for and now - oldest < self._hold:
+                return None
+            frames = [(self._users.get(k, 0), *self._q[k].popleft()) for k in ready]
+        arrivals = [t for _, t, _ in frames]
+        parts = [pcm for uid, _, pcm in frames if allow is None or allow(uid)]
+        n = max(len(p) for _, _, p in frames)
+        acc = np.zeros(n, dtype=np.int32)
+        for p in parts:
+            acc[: len(p)] += p
+        return np.clip(acc, -32768, 32767).astype(np.int16), arrivals
 
     def clear(self) -> None:
         with self._lock:
-            self._bufs.clear()
-            self._primed.clear()
+            self._q.clear()
+            self._last.clear()
+
+
+class LatencyStats:
+    """Recent samples (ms) with percentiles."""
+
+    def __init__(self, keep: int = 2000) -> None:
+        self.samples: collections.deque = collections.deque(maxlen=keep)
+
+    def add(self, ms: float) -> None:
+        self.samples.append(ms)
+
+    def summary(self) -> Dict[str, float]:
+        if not self.samples:
+            return {"n": 0}
+        xs = sorted(self.samples)
+        pick = lambda q: xs[min(len(xs) - 1, int(q * len(xs)))]  # noqa: E731
+        return {"n": len(xs), "p50": round(pick(0.5), 2), "p95": round(pick(0.95), 2), "max": round(xs[-1], 2)}
 
 
 class StreamingAudioSource(_AudioSourceBase):
@@ -342,6 +425,13 @@ class StreamingAudioSource(_AudioSourceBase):
         self._gain = float(gain)
         self._closed = False
         self.frames_played = 0
+        self._mark_pending = False
+        self.marked_played_at: Optional[float] = None   # when the first frame after ``mark()`` was read
+
+    def mark(self) -> None:
+        """Note the time the next audible frame is handed to the player (first audio of a turn)."""
+        with self._lock:
+            self._mark_pending, self.marked_played_at = True, None
 
     def is_opus(self) -> bool:  # pragma: no cover - trivial
         return False
@@ -363,6 +453,8 @@ class StreamingAudioSource(_AudioSourceBase):
             frame = bytes(self._buf[:FRAME_BYTES])
             del self._buf[:FRAME_BYTES]
             self.frames_played += 1
+            if self._mark_pending:
+                self._mark_pending, self.marked_played_at = False, time.monotonic()
         if len(frame) < FRAME_BYTES:
             frame += b"\x00" * (FRAME_BYTES - len(frame))
         return frame
@@ -580,7 +672,13 @@ class RealtimeVoiceSession:
         self.notify_text, self.allow_user = notify_text, allow_user
         self.on_activity, self.ensure_playback = on_activity, ensure_playback
         self.name = name
-        self.inbound = InboundMixer(config.jitter_ms)
+        self.inbound = InboundStream(config.hold_ms)
+        self.send_latency = LatencyStats()            # Discord frame decoded -> its append written to the socket
+        self._wire_ms = 0.0                           # audio sent this connection: the server's clock, in ms
+        self._sent_marks: collections.deque = collections.deque(maxlen=1000)   # (wire ms at end, time sent)
+        self.turns: List[Dict[str, Any]] = []         # per-turn latency records (the last 50)
+        self._turn: Optional[Dict[str, Any]] = None
+        self._turn_n = 0
         self.connected = asyncio.Event()
         self.closed = False
         self._ws = None
@@ -609,6 +707,8 @@ class RealtimeVoiceSession:
         self.session_info: Dict[str, Any] = {}
         self._allow_cache: Dict[int, tuple] = {}
         self._outage_notified = False
+        self.last_barge_in: Optional[Dict[str, Any]] = None
+        self._last_cut: Optional[tuple] = None        # (when, ms it took) of the last playback cut
 
     # ── lifecycle ──
     async def start(self) -> None:
@@ -662,8 +762,9 @@ class RealtimeVoiceSession:
         self._http = aiohttp.ClientSession()
         while not self.closed:
             headers = {}
-            if self.cfg.api_key_env and os.environ.get(self.cfg.api_key_env):
-                headers["Authorization"] = f"Bearer {os.environ[self.cfg.api_key_env]}"
+            key = self.cfg.api_key()
+            if key:
+                headers["Authorization"] = f"Bearer {key}"       # what the gateway relay checks; never logged
             try:
                 async with self._http.ws_connect(self.cfg.url, headers=headers, heartbeat=20,
                                                  max_msg_size=2 ** 24, protocols=("realtime",)) as ws:
@@ -712,6 +813,9 @@ class RealtimeVoiceSession:
     def _reset_conversation_state(self) -> None:
         self.audio_out.clear()
         self.inbound.clear()
+        self._wire_ms = 0.0
+        self._sent_marks.clear()
+        self._turn = None
         self.on_air, self.user_speaking = None, False
         self._audio_item, self._audio_item_samples = None, 0
         self._resample_in = Resampler(DISCORD_RATE, self.cfg.sample_rate)
@@ -754,31 +858,121 @@ class RealtimeVoiceSession:
             await self._add_note(note)
 
     # ── audio out to the server ──
+    async def _send_audio(self, pcm48) -> bool:
+        wire = self._resample_in.process(pcm48)
+        if not len(wire):
+            return True
+        ok = await self.send("input_audio_buffer.append",
+                             audio=base64.b64encode(wire.astype("<i2").tobytes()).decode("ascii"))
+        self._wire_ms += len(pcm48) * 1000 / DISCORD_RATE
+        self._sent_marks.append((self._wire_ms, time.monotonic()))
+        return ok
+
+    def _sent_time(self, wire_ms: float) -> Optional[float]:
+        """When the audio at ``wire_ms`` of the server's clock was sent."""
+        for end_ms, t in self._sent_marks:
+            if end_ms >= wire_ms:
+                return t
+        return None
+
     async def _pump_audio(self) -> None:
-        """Stream the channel's audio in real time, silence included: the server's clock is the audio it gets."""
-        step = self.cfg.chunk_ms / 1000
-        t0, sent = time.monotonic(), 0
+        """Stream the channel's audio as it arrives, and silence in between.
+
+        Each decoded Discord frame (20 ms) is sent the moment it is decoded: the
+        socket thread wakes this loop, nothing waits for a tick or a jitter
+        buffer.  When nobody is talking Discord sends no packets, so once the
+        stream lags real time by ``silence_fill_ms`` the gap is filled with
+        silence (in 20 ms frames, at most two per append): the server's clock is
+        the audio it receives.  Speech that arrives late pushes the stream a
+        little ahead of real time; the silence fill then waits until real time
+        has caught up, so the two never drift apart.
+        """
+        loop = asyncio.get_running_loop()
+        wake = asyncio.Event()
+        self.inbound.wake = lambda: loop.call_soon_threadsafe(wake.set)
+        fill = self.cfg.silence_fill_ms / 1000
+        t0, sent = time.monotonic(), 0                 # 48 kHz samples sent since t0
         last_check = t0
-        while True:
-            await asyncio.sleep(step)
-            now = time.monotonic()
-            due = int((now - t0) * DISCORD_RATE) - sent
-            if due > DISCORD_RATE:                     # the loop stalled for over a second: do not burst it all
-                t0, sent, due = now - step, 0, int(step * DISCORD_RATE)
-            if due <= 0:
-                continue
-            pcm48 = self.inbound.pull(due, self._allowed)
-            sent += due
-            wire = self._resample_in.process(pcm48)
-            if len(wire) and not await self.send("input_audio_buffer.append",
-                                                 audio=base64.b64encode(wire.astype("<i2").tobytes()).decode("ascii")):
-                return
-            if self.ensure_playback is not None and now - last_check > 2.0:
-                last_check = now
-                try:
-                    await self.ensure_playback()
-                except Exception:  # noqa: BLE001
-                    logger.debug("[%s] ensure_playback failed", self.name, exc_info=True)
+        np = _np()
+        try:
+            while True:
+                now = time.monotonic()
+                timeout = max(0.0, t0 + sent / DISCORD_RATE + fill - now)
+                deadline = self.inbound.next_deadline()
+                if deadline is not None:
+                    timeout = min(timeout, max(0.0, deadline - now))
+                if timeout > 0:
+                    try:
+                        await asyncio.wait_for(wake.wait(), timeout)
+                    except asyncio.TimeoutError:
+                        pass
+                wake.clear()
+                now = time.monotonic()
+                while (item := self.inbound.take(now, self._allowed)) is not None:
+                    pcm48, arrivals = item
+                    if not await self._send_audio(pcm48):
+                        return
+                    done = time.monotonic()
+                    for t in arrivals:
+                        self.send_latency.add((done - t) * 1000)
+                    sent += len(pcm48)
+                    now = done
+                lag = (now - t0) * DISCORD_RATE - sent
+                if lag > DISCORD_RATE * 2:             # the loop stalled for seconds: do not send it all at once
+                    t0, sent, lag = now - fill, 0, fill * DISCORD_RATE
+                if lag >= fill * DISCORD_RATE and not self.inbound.queued():
+                    frames = max(1, int(lag // FRAME_SAMPLES) - 1)      # leave one frame of slack for jitter
+                    while frames > 0:
+                        n = min(2, frames) * FRAME_SAMPLES
+                        if not await self._send_audio(np.zeros(n, dtype=np.int16)):
+                            return
+                        sent += n
+                        frames -= n // FRAME_SAMPLES
+                if self.ensure_playback is not None and now - last_check > 2.0:
+                    last_check = now
+                    try:
+                        await self.ensure_playback()
+                    except Exception:  # noqa: BLE001
+                        logger.debug("[%s] ensure_playback failed", self.name, exc_info=True)
+                self._finish_turn_if_played()
+        finally:
+            self.inbound.wake = None
+
+    # ── per-turn latency ──
+    def _finish_turn_if_played(self) -> None:
+        turn = self._turn
+        if not turn or "first_delta" not in turn or turn.get("done"):
+            return
+        played = self.audio_out.marked_played_at
+        if played is None:
+            if time.monotonic() - turn["first_delta"] > 5:
+                turn["done"] = True                       # never played (interrupted); keep what we have
+            return
+        turn["first_played"] = played
+        turn["done"] = True
+        self._report_turn(turn)
+
+    def _report_turn(self, turn: Dict[str, Any]) -> None:
+        def ms(a: str, b: str) -> Optional[int]:
+            return int((turn[b] - turn[a]) * 1000) if turn.get(a) and turn.get(b) else None
+        rec = {
+            "turn": turn["n"],
+            "speech_end_to_stopped_ms": ms("last_user_frame", "stopped"),    # end-of-turn detection (ATD)
+            "atd_audio_to_stopped_ms": ms("stopped_audio_sent", "stopped"),
+            "stopped_to_first_delta_ms": ms("stopped", "first_delta"),       # model + speech, first audio
+            "first_delta_to_played_ms": ms("first_delta", "first_played"),   # our playout
+            "speech_end_to_played_ms": ms("last_user_frame", "first_played"),
+            "send_path_ms": self.send_latency.summary(),
+        }
+        self.turns.append(rec)
+        del self.turns[:-50]
+        logger.info("[%s] realtime turn %d latency: %s", self.name, turn["n"], json.dumps(rec))
+        if self.cfg.debug and self.notify_text is not None:
+            sp = rec["send_path_ms"]
+            asyncio.ensure_future(self._notify(
+                f"**[Voice latency]** turn {rec['turn']}: speech end→ATD stop {rec['speech_end_to_stopped_ms']} ms, "
+                f"→first audio {rec['stopped_to_first_delta_ms']} ms, →played {rec['first_delta_to_played_ms']} ms; "
+                f"total {rec['speech_end_to_played_ms']} ms (send path p95 {sp.get('p95')} ms)"))
 
     # ── events from the server ──
     async def _on_event(self, event: Dict[str, Any]) -> None:
@@ -795,10 +989,20 @@ class RealtimeVoiceSession:
             if event.get("item_id") != self._audio_item:
                 self._audio_item, self._audio_item_samples = event.get("item_id"), 0
             self._audio_item_samples += len(pcm48)
+            turn = self._turn
+            if turn is not None and "stopped" in turn and "first_delta" not in turn:
+                turn["first_delta"] = time.monotonic()
+                self.audio_out.mark()
             self.audio_out.write(pcm48)
         elif kind == "input_audio_buffer.speech_started":
-            await self._interrupted()
-        elif kind in ("input_audio_buffer.speech_stopped", "input_audio_buffer.committed"):
+            await self._interrupted(event)
+        elif kind == "input_audio_buffer.speech_stopped":
+            self.user_speaking = False
+            now = time.monotonic()
+            self._turn_n += 1
+            self._turn = {"n": self._turn_n, "stopped": now, "last_user_frame": self.inbound.last_arrival or None,
+                          "stopped_audio_sent": self._sent_time(float(event.get("audio_end_ms") or 0))}
+        elif kind == "input_audio_buffer.committed":
             self.user_speaking = False
         elif kind == "response.created":
             rid = (event.get("response") or {}).get("id")
@@ -817,6 +1021,8 @@ class RealtimeVoiceSession:
                 if len(self._dead_responses) > 200:
                     self._dead_responses.clear()
                 self._dead_responses.add(response.get("id"))
+                # fish_duplex ends the reply (response.done cancelled) just before speech_started: cut here already
+                await self._cut_playback()
                 if response.get("status") == "failed":
                     logger.warning("[%s] realtime: response failed: %s", self.name, response.get("status_details"))
             for item in response.get("output") or []:              # calls that came without their own events
@@ -842,23 +1048,43 @@ class RealtimeVoiceSession:
         elif kind == "error":
             logger.warning("[%s] realtime error: %s", self.name, (event.get("error") or {}).get("message"))
 
-    async def _interrupted(self) -> None:
+    async def _interrupted(self, event: Optional[Dict[str, Any]] = None) -> None:
         """The user took the floor: silence at once, and tell the server how much of the reply was heard."""
+        now = time.monotonic()
         self.user_speaking = True
-        self.user_turn_started_at = time.monotonic()
-        dropped = self.audio_out.clear()
+        self.user_turn_started_at = now
+        cut = await self._cut_playback()
+        if cut is None and self._last_cut and now - self._last_cut[0] < 1.0:
+            cut = self._last_cut[1]                    # already cut when the reply's response.done came in
         if self.on_air is not None:
             self._dead_responses.add(self.on_air)
+        onset = self.inbound.utterance_start
+        self.last_barge_in = {"at": now, "playback_cut_ms": cut,
+                              "speech_onset_to_started_ms": int((now - onset) * 1000) if onset else None}
+        if cut is not None:
+            logger.info("[%s] realtime barge-in: %s", self.name, json.dumps(self.last_barge_in, default=str))
         if self.on_activity is not None:
             try:
                 self.on_activity()
             except Exception:  # noqa: BLE001
                 pass
+
+    async def _cut_playback(self) -> Optional[float]:
+        """Drop the queued reply audio (the frame the player is sending, at most 20 ms, still goes out).
+
+        Returns the milliseconds it took when there was audio to drop, else None."""
+        t = time.monotonic()
+        dropped = self.audio_out.clear()
+        took = (time.monotonic() - t) * 1000
         if dropped and self._audio_item:
             played = max(0, self._audio_item_samples - dropped)
             await self.send("conversation.item.truncate", item_id=self._audio_item, content_index=0,
                             audio_end_ms=int(played * 1000 / DISCORD_RATE))
-        self._audio_item, self._audio_item_samples = None, 0
+        if dropped or self._audio_item:
+            self._audio_item, self._audio_item_samples = None, 0
+            self._last_cut = (t, round(took, 3))
+            return round(took, 3)
+        return None
 
     # ── function calls ──
     def _dispatch_call(self, item: Dict[str, Any]) -> None:

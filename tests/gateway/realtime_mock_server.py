@@ -305,6 +305,97 @@ class MockRealtimeServer:
         return [e for e in self.events_out if e.get("type") == kind]
 
 
+class MockGatewayRelay:
+    """The voice-stack gateway's ``/v1/realtime`` relay (gateway.py ``realtime``) in front of a Realtime server.
+
+    Same auth as the gateway (``Authorization: Bearer``, ``x-api-key`` or the ``openai-insecure-api-key.`` subprotocol;
+    401 otherwise), same frame-for-frame pump in both directions.  With ``STREAM_AUDIO=1`` the gateway tees every
+    ``input_audio_buffer.append`` into its causal audio encoder as it passes; here the tee records each chunk's arrival
+    time, length and loudness (``appends``), which is what that encoder will see.
+    """
+
+    def __init__(self, upstream_url: str, api_key: str) -> None:
+        self.upstream_url, self.api_key = upstream_url, api_key
+        self.appends: list = []                     # (arrival monotonic, samples, rms)
+        self.rejected = 0
+        self.runner: web.AppRunner | None = None
+        self.port = 0
+        self.rate = 24000
+
+    @property
+    def url(self) -> str:
+        return f"ws://127.0.0.1:{self.port}/v1/realtime"
+
+    def _authorized(self, request: web.Request) -> bool:
+        import hmac
+        given = request.headers.get("x-api-key") or ""
+        auth = request.headers.get("Authorization", "")
+        if auth.lower().startswith("bearer "):
+            given = auth[7:].strip()
+        for proto in request.headers.get("Sec-WebSocket-Protocol", "").split(","):
+            proto = proto.strip()
+            if proto.startswith("openai-insecure-api-key."):
+                given = proto[len("openai-insecure-api-key."):]
+        return bool(self.api_key) and hmac.compare_digest(given.encode(), self.api_key.encode())
+
+    def _tee(self, data: str) -> None:
+        if '"input_audio_buffer.append"' not in data and '"session.update"' not in data:
+            return
+        event = json.loads(data)
+        if event.get("type") == "session.update":
+            rate = ((((event.get("session") or {}).get("audio") or {}).get("input") or {}).get("format") or {}).get("rate")
+            self.rate = int(rate or self.rate)
+            return
+        pcm = np.frombuffer(base64.b64decode(event["audio"]), dtype="<i2")
+        level = float(np.sqrt(np.mean(pcm.astype(np.float64) ** 2))) if len(pcm) else 0.0
+        self.appends.append((time.monotonic(), len(pcm), level))
+
+    async def handler(self, request: web.Request) -> web.StreamResponse:
+        import aiohttp
+        if not self._authorized(request):
+            self.rejected += 1
+            raise web.HTTPUnauthorized(text='{"error": "invalid or missing API key"}', content_type="application/json")
+        protos = [p.strip() for p in request.headers.get("Sec-WebSocket-Protocol", "").split(",") if p.strip()]
+        ws = web.WebSocketResponse(max_msg_size=2 ** 24, heartbeat=30, protocols=[p for p in protos if p == "realtime"])
+        await ws.prepare(request)
+        async with aiohttp.ClientSession() as http:
+            upstream = await http.ws_connect(self.upstream_url, max_msg_size=2 ** 24, heartbeat=30)
+
+            async def pump(src, dst, tee):
+                async for m in src:
+                    if m.type == WSMsgType.TEXT:
+                        if tee:
+                            self._tee(m.data)
+                        await dst.send_str(m.data)
+                    elif m.type == WSMsgType.BINARY:
+                        await dst.send_bytes(m.data)
+                    else:
+                        break
+                await dst.close()
+
+            tasks = [asyncio.create_task(pump(ws, upstream, True)), asyncio.create_task(pump(upstream, ws, False))]
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for t in tasks:
+                t.cancel()
+            await upstream.close()
+        await ws.close()
+        return ws
+
+    async def start(self) -> "MockGatewayRelay":
+        app = web.Application()
+        app.router.add_get("/v1/realtime", self.handler)
+        self.runner = web.AppRunner(app)
+        await self.runner.setup()
+        site = web.TCPSite(self.runner, "127.0.0.1", 0)
+        await site.start()
+        self.port = site._server.sockets[0].getsockname()[1]
+        return self
+
+    async def stop(self) -> None:
+        if self.runner is not None:
+            await self.runner.cleanup()
+
+
 async def _main(port: int) -> None:
     server = await MockRealtimeServer().start(port)
     print(f"mock realtime server on {server.url}")
