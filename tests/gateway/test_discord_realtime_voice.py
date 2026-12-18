@@ -524,7 +524,7 @@ class TestAgainstMockServer:
         assert server.replies_started == 1                           # ignored: the turn went on by itself
         assert server.emitted("response.output_audio_transcript.done")[0]["transcript"] == "No tasks running."
         update = server.sent("session.update")[0]["session"]
-        assert {t["name"] for t in update["tools"]} == {"computer_task", "task_status", "cancel_task", "list_tasks"}
+        assert {t["name"] for t in update["tools"]} == {"do_in_thread", "task_status", "cancel_task", "list_tasks"}
 
     def test_background_computer_task_reports_back(self):
         agent = MagicMock()
@@ -539,7 +539,7 @@ class TestAgainstMockServer:
 
         async def main():
             server = await MockRealtimeServer(replies=[
-                [("call", "computer_task", {"instruction": "Check the weather in Sydney"}),
+                [("call", "do_in_thread", {"instruction": "Check the weather in Sydney"}),
                  ("say", 2.0, "On it, checking now.")],                 # still talking when the task ends
                 [("say", 0.5, "It's 24 and sunny.")],
             ]).start()
@@ -566,7 +566,7 @@ class TestAgainstMockServer:
         messages = [e["item"] for e in server.sent("conversation.item.create") if e["item"]["type"] == "message"]
         texts = [m["content"][0]["text"] for m in messages]
         assert all(t.startswith(NOTE_PREFIX) for t in texts) and all(m["role"] == "user" for m in messages)
-        assert any("still working" in t for t in texts)                  # progress went in
+        assert any("still running" in t for t in texts)                  # progress went in
         finished = [t for t in texts if "finished" in t]
         assert finished and "sunny" in finished[0]
         # the result was spoken only once the agent had finished talking: the response.create that
@@ -579,7 +579,7 @@ class TestAgainstMockServer:
         reply2_history = server.history_at_reply[1]
         assert any("sunny" in (m.get("content") or "") for m in reply2_history)
         assert server.emitted("response.output_audio_transcript.done")[-1]["transcript"] == "It's 24 and sunny."
-        assert any("started" in n for n in notes) and any("sunny" in n for n in notes)
+        assert not any("Voice" in n and ("started" in n or "sunny" in n) for n in notes)   # the thread shows them
 
     def test_reconnects(self):
         async def main():
@@ -598,50 +598,15 @@ class TestAgainstMockServer:
 
 
 # ---------------------------------------------------------------------------
-# the gateway runner's side: a background task runs Hermes' normal agent loop
+# the gateway runner's side: a voice request is a message in the linked text thread
 # ---------------------------------------------------------------------------
 
 class TestRunnerTask:
-    """The voice task runs as the speaker's chat in the linked text channel: same session id as task_id (so the
-    same webtop), same context prompt, its own transcript."""
+    """A voice request goes into the linked text channel as a normal message from the speaker, and the
+    thread's own reply comes back."""
 
-    def _runner(self, monkeypatch, sessions):
-        import inspect
-
+    def _runner(self, sessions, db_messages):
         import gateway.run as gr
-        import hermes_cli.tools_config as tc
-        import run_agent
-
-        real_init = run_agent.AIAgent.__init__
-        made = {}
-
-        class FakeAgent:
-            def __init__(self, **kwargs):
-                inspect.signature(real_init).bind(None, **kwargs)     # every kwarg exists on the real AIAgent
-                made["kwargs"] = kwargs
-                self.cb = kwargs["tool_progress_callback"]
-
-            def run_conversation(self, user_message, task_id=None):
-                from gateway.session_context import get_session_env
-                made["prompt"], made["task_id"] = user_message, task_id
-                made["env_key"] = get_session_env("HERMES_SESSION_KEY")
-                self.cb("tool.started", "computer_use", "screenshot", {"action": "screenshot"})
-                self.cb("_thinking", "Looking for the weather widget")
-                return {"final_response": "Sunny, 24 degrees."}
-
-            def interrupt(self, message=None):
-                pass
-
-        monkeypatch.setattr(run_agent, "AIAgent", FakeAgent)
-        monkeypatch.setattr(gr, "_load_gateway_config", lambda: {"voice": {"mode": "realtime"}})
-        monkeypatch.setattr(tc, "_get_platform_tools", lambda cfg, key: {"hermes-discord", "homeassistant"})
-        monkeypatch.setattr(gr, "build_session_context",
-                            lambda source, config, entry: SimpleNamespace(source=source, entry=entry,
-                                                                          session_key=entry.session_key))
-        monkeypatch.setattr(gr, "build_session_context_prompt",
-                            lambda ctx, redact_pii=False: f"CONTEXT for {ctx.source.user_name} in #{ctx.source.chat_name}")
-
-        created = []
 
         class Store:
             def _generate_session_key(self, source):
@@ -650,80 +615,92 @@ class TestRunnerTask:
             def peek_session_id(self, key):
                 return sessions.get(key)
 
-            def lookup_by_session_id(self, sid):
-                for k, v in sessions.items():
-                    if v == sid:
-                        return SimpleNamespace(session_id=sid, session_key=k)
-                return None
-
-        class AsyncStore:
-            async def get_or_create_session(self, source):
-                key = Store()._generate_session_key(source)
-                sessions[key] = "20261216_new"
-                created.append(key)
-                return SimpleNamespace(session_id="20261216_new", session_key=key)
+        class DB:
+            def get_messages(self, sid):
+                return [m for m in db_messages if m["sid"] == sid]
 
         runner = gr.GatewayRunner.__new__(gr.GatewayRunner)
-        runner._provider_routing = {}
-        runner._session_db = None
-        runner._prefill_messages = None
         runner.config = None
         runner.session_store = Store()
-        runner._async_session_store = AsyncStore()
-        monkeypatch.setattr(gr.GatewayRunner, "async_session_store", property(lambda self: self._async_session_store),
-                            raising=False)
-        runtime = {}
-        monkeypatch.setattr(runner, "_resolve_session_agent_runtime",
-                            lambda source, session_key=None, user_config=None:
-                            runtime.setdefault("key", session_key) and ("local", {"api_key": "k", "base_url": "http://x"}),
-                            raising=False)
-        monkeypatch.setattr(runner, "_resolve_turn_agent_config",
-                            lambda prompt, model, rt: {"model": model, "runtime": rt}, raising=False)
-        monkeypatch.setattr(runner, "_resolve_session_reasoning_config", lambda source=None: None, raising=False)
-        monkeypatch.setattr(runner, "_refresh_fallback_model", lambda: None, raising=False)
-        monkeypatch.setattr(runner, "_cleanup_agent_resources", lambda agent: None, raising=False)
-        monkeypatch.setattr(runner, "_get_system_prompt_for_channel", lambda *a, **k: "CHANNEL PROMPT", raising=False)
-        member = SimpleNamespace(display_name="Jarrel")
-        client = SimpleNamespace(get_channel=lambda cid: SimpleNamespace(name="general"),
-                                 get_guild=lambda gid: SimpleNamespace(get_member=lambda uid: member))
-        adapter = SimpleNamespace(_voice_text_channels={5: 777}, _voice_sources={}, _client=client)
-        return runner, adapter, made, created, runtime
+        runner._session_db = DB()
+        sent, stopped = [], []
 
-    def test_reuses_the_speakers_chat_session_and_its_webtop(self, monkeypatch):
+        class Adapter:
+            _voice_text_channels = {5: 777}
+            _voice_sources = {}
+            _client = SimpleNamespace(
+                get_channel=lambda cid: SimpleNamespace(name="general"),
+                get_guild=lambda gid: SimpleNamespace(get_member=lambda uid: SimpleNamespace(display_name="Jarrel")))
+
+            async def voice_message_to_thread(self, source, text):
+                sent.append((source, text))
+                fut = asyncio.get_running_loop().create_future()
+
+                async def thread_works():
+                    await asyncio.sleep(0.05)
+                    db_messages.append({"sid": "20261115_chat", "role": "assistant", "timestamp": time.time(),
+                                        "content": f"Done: {text}"})
+                    fut.set_result(True)
+                asyncio.ensure_future(thread_works())
+                return fut
+
+            async def voice_stop_thread(self, source):
+                stopped.append(source.chat_id)
+
+        return runner, Adapter(), sent, stopped
+
+    def test_request_is_a_thread_message_and_the_thread_reply_comes_back(self):
         sessions = {"agent:main:discord:channel:777:42": "20261115_chat"}
-        runner, adapter, made, created, runtime = self._runner(monkeypatch, sessions)
-        progress, agents = [], []
+        old = [{"sid": "20261115_chat", "role": "assistant", "timestamp": time.time() - 60, "content": "old reply"}]
+        runner, adapter, sent, stopped = self._runner(sessions, old)
+        handles = []
 
         async def main():
-            return [await runner.run_voice_realtime_task(adapter, 5, "Check the weather", t, lambda k, x: progress.append(x),
-                                                         agents.append, speaker_id=42) for t in ("t1", "t2")]
+            reply = await runner.run_voice_realtime_task(adapter, 5, "Check the weather", "t1",
+                                                         lambda *a: None, handles.append, speaker_id=42)
+            handles[0].interrupt()
+            await asyncio.sleep(0)
+            return reply
 
-        assert asyncio.run(main()) == ["Sunny, 24 degrees."] * 2
-        kw = made["kwargs"]
-        assert made["task_id"] == "20261115_chat"                 # the chat's webtop / browser / computer-use identity
-        assert kw["session_id"].startswith("voice_20261115_chat_t2_")   # its own transcript row
-        assert "gateway_session_key" not in kw                    # never listed as that chat's session
-        assert not created                                        # no new session, no reset of the chat
-        assert runtime["key"] == "agent:main:discord:channel:777:42"   # the chat's /model override applies
-        assert made["env_key"] == "agent:main:discord:channel:777:42"
-        assert "computer_use" in kw["enabled_toolsets"] and "hermes-discord" in kw["enabled_toolsets"]
-        assert kw["platform"] == "discord" and kw["chat_id"] == "777" and kw["user_id"] == "42"
-        assert kw["user_name"] == "Jarrel" and kw["chat_name"] == "general"
-        eph = kw["ephemeral_system_prompt"]
-        assert eph.startswith("CONTEXT for Jarrel in #general") and "CHANNEL PROMPT" in eph and "read aloud" in eph
-        assert made["prompt"] == "Check the weather"
-        assert progress[:2] == ["computer_use screenshot: screenshot", "thinking: Looking for the weather widget"]
-        assert isinstance(agents[0], object) and agents[-1] is None
+        assert asyncio.run(main()) == "Done: Check the weather"
+        source, text = sent[0]
+        assert text == "Check the weather"
+        assert (source.chat_id, source.user_id, source.user_name, source.chat_name) == ("777", "42", "Jarrel", "general")
+        assert handles[-1] is None
+        assert stopped == ["777"]                                     # cancelling sends /stop to the thread
 
-    def test_creates_the_channel_session_only_when_there_is_none(self, monkeypatch):
-        runner, adapter, made, created, _ = self._runner(monkeypatch, {})
+    def test_no_text_reply(self):
+        runner, adapter, sent, _ = self._runner({}, [])
 
         async def main():
-            return await runner.run_voice_realtime_task(adapter, 5, "x", "t1", lambda *a: None, lambda a: None,
-                                                        speaker_id=42)
+            return await runner.run_voice_realtime_task(adapter, 5, "x", "t1", lambda *a: None, lambda a: None)
+
+        assert "without a text reply" in asyncio.run(main())
+
+
+class TestThreadWaiters:
+    """The adapter wakes a voice request only when the thread has nothing else queued."""
+
+    def _adapter(self, pending):
+        from plugins.platforms.discord.adapter import DiscordAdapter
+        fake = SimpleNamespace(_voice_turn_waiters={}, _pending_messages=pending,
+                               _text_batch_key=lambda event: event.key)
+        return DiscordAdapter, fake
+
+    def test_waits_while_its_message_is_queued(self):
+        async def main():
+            cls, fake = self._adapter({"k": object()})
+            fut = asyncio.get_running_loop().create_future()
+            fake._voice_turn_waiters["k"] = [fut]
+            cls._resolve_voice_turn_waiters(fake, SimpleNamespace(key="k"))      # an earlier turn ended
+            assert not fut.done()
+            fake._pending_messages.clear()
+            cls._resolve_voice_turn_waiters(fake, SimpleNamespace(key="other"))  # another chat
+            assert not fut.done()
+            cls._resolve_voice_turn_waiters(fake, SimpleNamespace(key="k"))      # its own turn ended
+            assert fut.done() and "k" not in fake._voice_turn_waiters
 
         asyncio.run(main())
-        assert created == ["agent:main:discord:channel:777:42"] and made["task_id"] == "20261216_new"
 
 
 class TestSerialTasks:
@@ -740,7 +717,7 @@ class TestSerialTasks:
             events.append((task.id, kind, text))
 
         async def main():
-            mgr = VoiceTaskManager(runner, on_event)
+            mgr = VoiceTaskManager(runner, on_event, serial=True)
             a = mgr.start("first")
             b = mgr.start("second")
             assert (a.status, b.status) == ("running", "queued")
@@ -754,6 +731,25 @@ class TestSerialTasks:
         assert order == [("start", "t1"), ("end", "t1"), ("start", "t2"), ("end", "t2")]
         assert (a.status, b.status, c.status) == ("done", "done", "cancelled")
         assert ("t2", "queued", "t1") in events and ("t3", "finished", "") in events
+
+
+def test_requests_run_side_by_side_by_default():
+    order = []
+
+    async def runner(instruction, task_id, on_progress, set_agent):
+        order.append(("start", task_id))
+        await asyncio.sleep(0.05)
+        order.append(("end", task_id))
+        return task_id
+
+    async def main():
+        mgr = VoiceTaskManager(runner, lambda *a: asyncio.sleep(0))
+        ts = [mgr.start(f"job {i}") for i in range(4)]
+        assert all(t.status == "running" for t in ts)
+        await asyncio.gather(*(t.future for t in ts))
+
+    asyncio.run(main())
+    assert [k for k, _ in order[:4]] == ["start"] * 4
 
 
 def test_unreachable_server_is_reported_once():
@@ -918,3 +914,18 @@ class TestStreamingThroughRelay:
         assert after and all(f == SILENCE_FRAME for _, f in after)
         assert session.last_barge_in["playback_cut_ms"] is not None
         assert session.last_barge_in["playback_cut_ms"] < 5
+
+
+class TestVoiceSteer:
+    def test_voice_thread_message_steers_a_busy_session(self):
+        from gateway.platforms.base import MessageEvent
+        assert MessageEvent(text="x").steer_when_busy is False
+        src = open("plugins/platforms/discord/adapter.py").read()
+        assert "steer_when_busy=True" in src
+
+    def test_instructions_speak_as_hermes(self):
+        from plugins.platforms.discord import realtime_voice as rv
+        text = rv.DEFAULT_INSTRUCTIONS
+        assert "first person" in text
+        assert "You cannot do any work yourself" not in text
+        assert "do_in_thread" in text

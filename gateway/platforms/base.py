@@ -1759,6 +1759,10 @@ class MessageEvent:
     # Applied at API call time and never persisted to transcript history.
     channel_prompt: Optional[str] = None
 
+    # Steer into a running turn instead of interrupting it when the session is busy
+    # (requests relayed from a realtime voice call).
+    steer_when_busy: bool = False
+
     # Channel context recovered by history backfill (e.g. messages between
     # bot turns that were missed due to require_mention).  Kept separate
     # from ``text`` so the sender-prefix logic in run.py can operate on the

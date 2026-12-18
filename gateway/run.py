@@ -5437,10 +5437,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # that?" follow-ups are common while a long turn runs.  Interrupting
         # on each one kills the work in progress, so steer voice-channel
         # input into the running turn instead (falls back to queue).
-        if (
-            effective_mode == "interrupt"
-            and event.message_type == MessageType.VOICE
-            and getattr(event.raw_message, "guild_id", None) is not None
+        if effective_mode == "interrupt" and (
+            getattr(event, "steer_when_busy", False)
+            or (
+                event.message_type == MessageType.VOICE
+                and getattr(event.raw_message, "guild_id", None) is not None
+            )
         ):
             effective_mode = "steer"
         demoted_for_subagents = (
@@ -13328,33 +13330,19 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         set_agent,
         speaker_id: int = 0,
     ) -> str:
-        """Run a background task asked for by voice (``voice.mode: realtime``).
+        """Handle a request made by voice (``voice.mode: realtime``) in the linked text thread.
 
-        The Realtime voice model calls ``computer_task``; this runs Hermes'
-        normal agent loop and returns its final response.  It acts as the
-        speaker in the linked Discord text channel, in that chat's own
-        context:
+        The Realtime voice model calls ``ask_hermes``.  The request is posted in
+        the Discord text channel linked to the call and handled as a normal
+        message from the speaker: the chat's own session, history, tools and
+        busy-session rules.  Hermes there decides how to do it (desktop,
+        terminal, subagents, ...).  Returns the thread's reply once the thread
+        has finished with the request.
 
-        * **webtop / tool identity**: ``task_id`` is the text channel
-          session's id (the one the speaker's normal Discord chat uses), so
-          the webtop pool, browser and computer-use backends resolve to that
-          chat's existing container -- no new webtop per voice task, the same
-          logins, and the terminal's webtop-ownership guard sees it as the
-          same thread.  Every task of the call gets the same identity.
-        * **prompt**: the same session context prompt, channel prompt,
-          prefill, toolsets (+ ``computer_use``), memory and skills index as a
-          message in that chat.
-        * **transcript**: the task keeps its own session row
-          (``voice_<chat session>_<task>``) without the chat's session_key, so
-          it never writes into the chat's history or shows up as that chat's
-          session.
-
-        Tool progress is reported through ``on_progress(kind, text)``; the
-        agent is handed to ``set_agent`` so the task can be interrupted.
-        Called from the event loop; the agent runs in the gateway executor.
+        ``set_agent`` gets a handle whose ``interrupt()`` sends /stop to the
+        thread, so cancelling a voice request stops the thread's work.
+        ``on_progress`` gets the thread's tool calls and text while it works.
         """
-        import uuid as _uuid
-        from run_agent import AIAgent
 
         text_ch_id = adapter._voice_text_channels.get(guild_id)
         source_data = getattr(adapter, "_voice_sources", {}).get(guild_id)
@@ -13386,110 +13374,69 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             except Exception:
                 pass
 
-        # The chat's session: read-only lookup first (no auto-reset of the user's chat); created only when the
-        # channel has none yet, exactly as the next text message there would.
         session_key = self._session_key_for_source(source)
-        chat_session_id = self.session_store.peek_session_id(session_key)
-        session_entry = self.session_store.lookup_by_session_id(chat_session_id) if chat_session_id else None
-        if session_entry is None:
-            session_entry = await self.async_session_store.get_or_create_session(source)
-            session_key, chat_session_id = session_entry.session_key, session_entry.session_id
-        context = build_session_context(source, self.config, session_entry)
+        loop = asyncio.get_running_loop()
 
-        user_config = _load_gateway_config()
-        model, runtime_kwargs = self._resolve_session_agent_runtime(
-            source=source, session_key=session_key, user_config=user_config)
-        if not runtime_kwargs.get("api_key") and not runtime_kwargs.get("base_url"):
-            raise RuntimeError("no provider credentials configured")
-        platform_key = _platform_config_key(source.platform)
-        from hermes_cli.tools_config import _get_platform_tools
-        rt_cfg = ((user_config.get("voice") or {}).get("realtime") or {})
-        enabled_toolsets = rt_cfg.get("task_toolsets") or sorted(_get_platform_tools(user_config, platform_key))
-        enabled_toolsets = sorted(set(enabled_toolsets) | {"computer_use"})
-        agent_cfg = user_config.get("agent") or {}
-        disabled_toolsets = agent_cfg.get("disabled_toolsets") or None
-        pr = self._provider_routing
-        turn_route = self._resolve_turn_agent_config(instruction, model, runtime_kwargs)
+        class _ThreadStop:
+            def interrupt(self, _message: str = "") -> None:
+                loop.create_task(adapter.voice_stop_thread(source))
 
-        redact_pii = bool((user_config.get("privacy") or {}).get("redact_pii", False))
-        ephemeral = build_session_context_prompt(context, redact_pii=redact_pii) or ""
-        channel_prompt = self._get_system_prompt_for_channel(
-            source.platform, source.chat_id or "",
-            thread_id=getattr(source, "thread_id", None), parent_id=getattr(source, "parent_chat_id", None))
-        if channel_prompt:
-            ephemeral = (ephemeral + "\n\n" + channel_prompt).strip()
-        ephemeral = (ephemeral + "\n\n[Voice task: started by voice from the Discord voice call linked to this "
-                     "channel. You share this chat's computer (webtop) and tools. Work autonomously; nobody can "
-                     "answer questions until you are done. Finish with a short plain-text summary of the outcome "
-                     "(two or three sentences, no markdown): it is read aloud.]").strip()
-
-        def progress(event_type: str, tool_name: str = None, preview: str = None, args: dict = None, **kwargs):
-            try:
-                if event_type == "tool.started" and tool_name and tool_name != "_thinking":
-                    text = tool_name
-                    if tool_name == "computer_use" and isinstance(args, dict) and args.get("action"):
-                        text += f" {args.get('action')}"
-                    if preview:
-                        text += f": {str(preview).strip()[:120]}"
-                    on_progress("tool", text)
-                elif event_type == "_thinking" and tool_name:
-                    on_progress("thinking", f"thinking: {str(tool_name).strip()[:160]}")
-            except Exception:
-                logger.debug("voice task progress failed", exc_info=True)
-
-        def run_sync():
-            agent = AIAgent(
-                model=turn_route["model"],
-                **turn_route["runtime"],
-                max_iterations=_current_max_iterations(),
-                quiet_mode=True,
-                verbose_logging=False,
-                enabled_toolsets=enabled_toolsets,
-                disabled_toolsets=disabled_toolsets,
-                ephemeral_system_prompt=ephemeral or None,
-                prefill_messages=getattr(self, "_prefill_messages", None) or None,
-                reasoning_config=self._resolve_session_reasoning_config(source=source),
-                service_tier=self._load_service_tier(),
-                request_overrides=turn_route.get("request_overrides"),
-                providers_allowed=pr.get("only"),
-                providers_ignored=pr.get("ignore"),
-                providers_order=pr.get("order"),
-                provider_sort=pr.get("sort"),
-                provider_require_parameters=pr.get("require_parameters", False),
-                provider_data_collection=pr.get("data_collection"),
-                session_id=f"voice_{chat_session_id}_{task_id}_{_uuid.uuid4().hex[:6]}",
-                platform=platform_key,
-                user_id=source.user_id,
-                user_id_alt=source.user_id_alt,
-                user_name=source.user_name,
-                chat_id=source.chat_id,
-                chat_name=source.chat_name,
-                chat_type=source.chat_type,
-                thread_id=source.thread_id,
-                session_db=getattr(self._session_db, "_db", self._session_db),
-                fallback_model=self._refresh_fallback_model(),
-                tool_progress_callback=progress,
-            )
-            set_agent(agent)
-            try:
-                # task_id = the chat session's id: its webtop, browser and computer-use backend
-                return agent.run_conversation(user_message=instruction, task_id=chat_session_id)
-            finally:
-                set_agent(None)
-                self._cleanup_agent_resources(agent)
-
-        logger.info("Voice task %s started (chat session %s, key %s): %s",
-                    task_id, chat_session_id, session_key, instruction[:200])
-        tokens = self._set_session_env(context)
+        sent_at = time.time()
+        logger.info("Voice request %s -> thread %s (%s): %s", task_id, source.chat_id, session_key, instruction[:200])
+        done = await adapter.voice_message_to_thread(source, instruction)
+        set_agent(_ThreadStop())
+        session_id = self.session_store.peek_session_id(session_key)
+        db = getattr(self._session_db, "_db", self._session_db)
+        seen = 0
         try:
-            result = await self._run_in_executor_with_context(run_sync)
+            # While the thread works, feed what it is doing to the voice model so it can answer
+            # "where are you up to" without sending another message to the thread.
+            while not done.done():
+                try:
+                    await asyncio.wait_for(asyncio.shield(done), timeout=10.0)
+                except asyncio.TimeoutError:
+                    pass
+                if done.done() or not session_id or db is None:
+                    continue
+                try:
+                    msgs = await asyncio.to_thread(db.get_messages, session_id)
+                except Exception:
+                    continue
+                fresh = [m for m in (msgs or []) if float(m.get("timestamp") or 0) >= sent_at][seen:]
+                seen += len(fresh)
+                for m in fresh:
+                    if m.get("role") != "assistant":
+                        continue
+                    text = (m.get("content") or "").strip()
+                    if text:
+                        on_progress("text", text[:200])
+                    calls = m.get("tool_calls") or []
+                    if isinstance(calls, str):
+                        try:
+                            calls = json.loads(calls)
+                        except Exception:
+                            calls = []
+                    for c in calls if isinstance(calls, list) else []:
+                        fn = (c.get("function") or {}) if isinstance(c, dict) else {}
+                        name = fn.get("name") or (c.get("name") if isinstance(c, dict) else None)
+                        if name:
+                            on_progress("tool", f"{name} {str(fn.get('arguments') or '')[:100]}".strip())
         finally:
-            self._clear_session_env(tokens)
-        response = (result or {}).get("final_response") or ""
-        if not response and result and result.get("error"):
-            raise RuntimeError(str(result["error"]))
-        logger.info("Voice task %s finished: %s", task_id, response[:200])
-        return response
+            set_agent(None)
+
+        # The thread's reply: its last assistant message since the request was sent.
+        session_id = self.session_store.peek_session_id(session_key) or session_id
+        reply = ""
+        if session_id and db is not None:
+            msgs = await asyncio.to_thread(db.get_messages, session_id)
+            for m in reversed(msgs or []):
+                if float(m.get("timestamp") or 0) < sent_at:
+                    break
+                if m.get("role") == "assistant" and (m.get("content") or "").strip():
+                    reply = str(m["content"]).strip()
+                    break
+        logger.info("Voice request %s answered: %s", task_id, reply[:200])
+        return reply or "(Hermes finished in the thread without a text reply.)"
 
     async def _run_background_task(
         self,

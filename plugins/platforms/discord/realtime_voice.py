@@ -86,34 +86,38 @@ DEFAULT_URL = "ws://127.0.0.1:8030/v1/realtime"     # the voice-stack gateway re
 NOTE_PREFIX = "[Task update]"
 
 DEFAULT_INSTRUCTIONS = (
-    "You are Hermes, a voice assistant talking with the user in a Discord voice channel. "
-    "Keep your replies short and conversational; this is speech, so no lists, markdown or emoji.\n"
-    "You cannot see or operate the computer yourself. For anything that needs the computer or the "
-    "internet (using apps or websites, reading or writing files, checking something on screen, "
-    "smart-home control, looking things up), call computer_task with a complete, self-contained "
-    "instruction. It returns at once and runs in the background, often for minutes: say briefly that "
-    "you are on it and keep talking with the user meanwhile. Do not wait for it or call it again for "
-    "the same job.\n"
-    f"Messages that start with {NOTE_PREFIX} come from the background tasks, not from the user. When "
-    "one says a task has finished, tell the user the outcome in a sentence or two. Use task_status, "
-    "list_tasks and cancel_task when the user asks about or wants to stop a task."
+    "You are Hermes, talking with the user by voice in Discord. Speak in the first person: you are the "
+    "one doing the work. Keep replies short and conversational; this is speech, so no lists, markdown or emoji.\n"
+    "You do your work in the Discord text thread linked to this call. There you have all your tools "
+    "(computer, browser, terminal, other machines, coding sessions, smart home, web search, subagents) "
+    "and the thread's history. To do anything that needs a tool or information you do not have, call "
+    "do_in_thread with a complete, self-contained message, written as the user would type it in the thread. "
+    "It returns at once and the work can take minutes. Say briefly what you are doing, for example "
+    "'checking now', and keep talking with the user. Speak about the work as your own. Do not say that "
+    "you asked someone, and do not call Hermes 'it' or 'he'.\n"
+    "If work is already running, a new message joins the running work. Do not send progress questions "
+    "such as 'where are you up to' or 'is it done' to the thread. Answer them from the latest "
+    f"{NOTE_PREFIX} notes or with list_tasks.\n"
+    f"Messages that start with {NOTE_PREFIX} are notes from your own work in the thread, not from the "
+    "user. When one gives a result, tell the user the outcome in a sentence or two. Use cancel_task only "
+    "when the user asks you to stop. It stops all the work in the thread."
 )
 
 TOOLS: List[Dict[str, Any]] = [
     {
         "type": "function",
-        "name": "computer_task",
+        "name": "do_in_thread",
         "description": (
-            "Start a background task that Hermes carries out on the computer (apps, browser, files, "
-            "smart home, web search; it can see the screen). Returns immediately with a task id; "
-            "progress and the result arrive later as [Task update] messages."
+            "Do work in your linked Discord text thread, where you have all your tools and the thread's "
+            "history. The message goes in as if the user typed it there. Returns immediately with a request "
+            "id; the result arrives later as a [Task update] note."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "instruction": {
                     "type": "string",
-                    "description": "What to do, complete and self-contained (the task does not hear this conversation).",
+                    "description": "The message for the thread, complete and self-contained (the thread does not hear this call).",
                 },
             },
             "required": ["instruction"],
@@ -122,7 +126,7 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "type": "function",
         "name": "task_status",
-        "description": "The state, latest progress and result of a background task (the most recent one if no id is given).",
+        "description": "The state and reply of a request sent with do_in_thread (the most recent one if no id is given).",
         "parameters": {
             "type": "object",
             "properties": {"task_id": {"type": "string", "description": "The task id, e.g. t1."}},
@@ -131,7 +135,7 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "type": "function",
         "name": "cancel_task",
-        "description": "Stop a running background task.",
+        "description": "Stop Hermes working on a request (sends /stop to the thread).",
         "parameters": {
             "type": "object",
             "properties": {"task_id": {"type": "string", "description": "The task id, e.g. t1."}},
@@ -141,7 +145,7 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "type": "function",
         "name": "list_tasks",
-        "description": "All background tasks of this call with their state.",
+        "description": "All requests sent to Hermes in this call with their state.",
         "parameters": {"type": "object", "properties": {}},
     },
 ]
@@ -171,7 +175,7 @@ class RealtimeVoiceConfig:
     result_max_chars: int = 1500
     mirror_to_text: bool = True         # task start / result lines in the linked text channel
     mirror_transcripts: bool = False    # the agent's spoken sentences too
-    max_tasks: int = 3                  # running at once
+    max_tasks: int = 10                 # requests waiting for a reply at once
     task_timeout_s: float = 1800.0
     reconnect_min_s: float = 1.0
     reconnect_max_s: float = 30.0
@@ -544,7 +548,7 @@ class VoiceTaskManager:
     """
 
     def __init__(self, runner: Optional[TaskRunner], on_event: Callable[[VoiceTask, str, str], Awaitable[None]],
-                 max_tasks: int = 3, timeout_s: float = 1800.0, serial: bool = True) -> None:
+                 max_tasks: int = 10, timeout_s: float = 1800.0, serial: bool = False) -> None:
         self.runner, self.on_event = runner, on_event
         self.max_tasks, self.timeout_s = max_tasks, timeout_s
         self.tasks: Dict[str, VoiceTask] = {}
@@ -563,8 +567,9 @@ class VoiceTaskManager:
         instruction = (instruction or "").strip()
         if not instruction:
             raise ValueError("instruction is empty")
-        if len(self.running) >= self.max_tasks:
-            raise RuntimeError(f"{self.max_tasks} tasks are already running; wait for one or cancel one")
+        active = [t for t in self.running if t.status == "running"]
+        if len(active) >= self.max_tasks:
+            raise RuntimeError(f"{self.max_tasks} requests are still waiting for a reply; wait for one or cancel one")
         self._loop = asyncio.get_running_loop()
         self._n += 1
         busy = self._serial is not None and bool(self.running)
@@ -1143,13 +1148,13 @@ class RealtimeVoiceSession:
         await self.send("response.create")
 
     async def call_tool(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
-        if name == "computer_task":
-            task = self.tasks.start(str(args.get("instruction") or ""))
+        if name in ("do_in_thread", "ask_hermes", "computer_task"):  # older names too
+            task = self.tasks.start(str(args.get("instruction") or args.get("message") or ""))
             if task.status == "queued":
                 return {"task_id": task.id, "status": "queued",
-                        "note": "Another task is using the computer; this one starts when it is done. Tell the user."}
-            return {"task_id": task.id, "status": "started",
-                    "note": "Runs in the background; updates will follow. Tell the user it has started."}
+                        "note": "Queued behind an earlier request. Tell the user."}
+            return {"task_id": task.id, "status": "sent",
+                    "note": "Working on it in the thread; the result will follow as a note. Tell the user you are on it."}
         if name == "task_status":
             task = self.tasks.get(args.get("task_id"))
             if task is None:
@@ -1168,13 +1173,7 @@ class RealtimeVoiceSession:
     async def task_event(self, task: VoiceTask, kind: str, text: str) -> None:
         """Called by the task manager (through the adapter) for task started / progress / finished."""
         now = time.monotonic()
-        if kind == "queued":
-            if self.cfg.mirror_to_text:
-                await self._notify(f"**[Voice task {task.id}]** queued behind {text}: {task.instruction[:500]}")
-            return
-        if kind == "started":
-            if self.cfg.mirror_to_text:
-                await self._notify(f"**[Voice task {task.id}]** started: {task.instruction[:500]}")
+        if kind in ("queued", "started"):          # the request itself shows in the thread
             return
         if kind == "progress":
             if now - task.last_note_at < self.cfg.progress_interval_s or task.steps == task.noted_steps:
@@ -1185,21 +1184,20 @@ class RealtimeVoiceSession:
             if speak:
                 task.last_spoken_at = now
             recent = "; ".join(task.progress[-3:])
-            await self.add_note(f"{NOTE_PREFIX} Task {task.id} is still working ({task.steps} steps, "
+            await self.add_note(f"{NOTE_PREFIX} Request {task.id} is still running ({task.steps} steps, "
                                 f"{int(time.time() - task.started_at)} s). Recent: {recent}", speak=speak)
             return
         if kind == "finished":
             if task.status == "done":
                 body = task.result[: self.cfg.result_max_chars]
-                note = (f"{NOTE_PREFIX} Task {task.id} finished. Result: {body}\n"
+                note = (f"{NOTE_PREFIX} Request {task.id} finished. Your reply in the thread: {body}\n"
                         "Tell the user the outcome briefly.")
             elif task.status == "cancelled":
                 note = f"{NOTE_PREFIX} Task {task.id} was cancelled."
             else:
                 note = f"{NOTE_PREFIX} Task {task.id} failed: {task.error[:300]}. Tell the user briefly."
-            if self.cfg.mirror_to_text:
-                tail = task.result if task.status == "done" else (task.error or task.status)
-                await self._notify(f"**[Voice task {task.id}]** {task.status}: {tail[:1800]}")
+            if self.cfg.mirror_to_text and task.status == "failed":   # replies already show in the thread
+                await self._notify(f"**[Voice request {task.id}]** failed: {(task.error or '')[:1800]}")
             await self.add_note(note, speak=task.status != "cancelled")
 
     async def add_note(self, text: str, speak: bool) -> None:

@@ -1141,6 +1141,9 @@ class DiscordAdapter(BasePlatformAdapter):
         self._voice_realtime: Dict[int, Any] = {}  # guild_id -> RealtimeVoiceSession
         self._voice_realtime_sources: Dict[int, Any] = {}  # guild_id -> StreamingAudioSource
         self._voice_realtime_tasks: Dict[int, Any] = {}  # guild_id -> VoiceTaskManager
+        # Voice requests posted into a text thread wait here (session key -> futures) until the
+        # thread has nothing left to process.
+        self._voice_turn_waiters: Dict[str, List[asyncio.Future]] = {}
         # Track threads where the bot has participated so follow-up messages
         # in those threads don't require @mention.  Persisted to disk so the
         # set survives gateway restarts.
@@ -2285,6 +2288,7 @@ class DiscordAdapter(BasePlatformAdapter):
 
     async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
         """Swap the in-progress reaction for a final success/failure reaction."""
+        self._resolve_voice_turn_waiters(event)
         if not self._reactions_enabled():
             return
         message = event.raw_message
@@ -3497,10 +3501,7 @@ class DiscordAdapter(BasePlatformAdapter):
                 session = self._voice_realtime.get(guild_id)
                 if session is not None:
                     await session.task_event(task, kind, text)
-                elif kind == "finished":
-                    # No voice connection right now: the result still reaches the text channel.
-                    await self._voice_text_notify(guild_id, f"**[Voice task {task.id}]** {task.status}: "
-                                                            f"{(task.result or task.error)[:1800]}")
+                # No voice connection: nothing to do, the reply is already in the thread.
 
             mgr = VoiceTaskManager(task_runner if run_task else None, on_event,
                                    max_tasks=cfg.max_tasks, timeout_s=cfg.task_timeout_s)
@@ -3523,6 +3524,53 @@ class DiscordAdapter(BasePlatformAdapter):
         except Exception:
             pass
         return 0
+
+    # ── voice requests as messages in the linked text thread ──
+    def _resolve_voice_turn_waiters(self, event: MessageEvent) -> None:
+        """A turn finished: wake voice requests waiting on this session once nothing else is queued.
+
+        Runs before the base adapter drains ``_pending_messages``, so a voice request queued behind
+        another message is still pending here and keeps waiting for its own turn."""
+        try:
+            key = self._text_batch_key(event)
+        except Exception:
+            return
+        if key not in self._voice_turn_waiters or key in self._pending_messages:
+            return
+        for fut in self._voice_turn_waiters.pop(key, []):
+            if not fut.done():
+                fut.set_result(True)
+
+    async def voice_message_to_thread(self, source, text: str) -> "asyncio.Future":
+        """Post a voice request in its linked text channel and handle it as a message from the speaker.
+
+        The request goes through the normal message path (busy-session queueing, /stop, the chat's
+        session and tools), exactly as if the speaker had typed it.  Returns a future that is done
+        when the thread has finished with it."""
+        name = source.user_name or "voice"
+        echo = f"🎙️ **{name}:** {text}"
+        echo = echo[:2000].replace("@everyone", "@\u200beveryone").replace("@here", "@\u200bhere")
+        try:
+            await self.send(source.chat_id, echo)
+        except Exception:
+            logger.debug("voice request echo failed", exc_info=True)
+        parent_id = getattr(source, "parent_chat_id", None) or None
+        event = MessageEvent(
+            text=text,
+            message_type=MessageType.TEXT,
+            source=source,
+            auto_skill=self._resolve_channel_skills(source.chat_id, parent_id),
+            channel_prompt=self._resolve_channel_prompt(source.chat_id, parent_id),
+            steer_when_busy=True,
+        )
+        fut = asyncio.get_running_loop().create_future()
+        self._voice_turn_waiters.setdefault(self._text_batch_key(event), []).append(fut)
+        await self.handle_message(event)
+        return fut
+
+    async def voice_stop_thread(self, source) -> None:
+        """Send /stop to the thread, as the speaker typing it would."""
+        await self.handle_message(MessageEvent(text="/stop", message_type=MessageType.TEXT, source=source))
 
     async def _voice_text_notify(self, guild_id: int, text: str) -> None:
         text_ch_id = self._voice_text_channels.get(guild_id)
