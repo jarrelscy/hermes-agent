@@ -17,6 +17,13 @@ _FWDS: dict = {}  # lan_port -> container currently served on it
 _FWD_LOCK = threading.Lock()
 _BRIDGE_CACHE: dict = {}
 _BRIDGE_TTL = 10.0
+# Last time a person opened each desktop through this dashboard's forwarder.
+# The pool's own last_used only moves when the agent uses the browser.
+VISITS_FILE = CONFIG_ROOT / "dashboard_visits.json"
+_VISITS: dict = {}  # container -> epoch seconds
+_VISITS_LOCK = threading.Lock()
+_VISIT_SAVE_EVERY = 30.0
+_visits_saved_at = 0.0
 
 # Helper: load .env best-effort
 def _load_env(path: str) -> None:
@@ -112,8 +119,66 @@ def _serve_forwarder(lan_port: int) -> None:
             except Exception:
                 pass
             continue
+        _record_visit(container)
         threading.Thread(target=_pipe, args=(client, upstream), daemon=True).start()
         threading.Thread(target=_pipe, args=(upstream, client), daemon=True).start()
+
+def _load_visits() -> None:
+    try:
+        data = json.loads(VISITS_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            _VISITS.update({str(k): float(v) for k, v in data.items()})
+    except Exception:
+        pass
+
+
+def _record_visit(container: str, now: float | None = None) -> None:
+    """Note that someone connected to ``container``'s desktop.
+
+    Saves to disk at most every _VISIT_SAVE_EVERY seconds, because one page
+    load opens many connections."""
+    global _visits_saved_at
+    now = time.time() if now is None else now
+    with _VISITS_LOCK:
+        _VISITS[container] = now
+        if now - _visits_saved_at < _VISIT_SAVE_EVERY:
+            return
+        _visits_saved_at = now
+        snapshot = dict(_VISITS)
+    try:
+        tmp = VISITS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(snapshot), encoding="utf-8")
+        tmp.replace(VISITS_FILE)
+    except Exception as e:
+        print(f"[visits] save failed: {e}", flush=True)
+
+
+def _last_interacted(agent_ts, visit_ts) -> tuple[float, str]:
+    """Return (timestamp, who) for the most recent use; (0, "") if never."""
+    try:
+        a = float(agent_ts or 0)
+    except (TypeError, ValueError):
+        a = 0.0
+    v = float(visit_ts or 0)
+    if a <= 0 and v <= 0:
+        return 0.0, ""
+    return (v, "you") if v > a else (a, "agent")
+
+
+def _ago(ts: float, now: float | None = None) -> str:
+    if not ts or ts <= 0:
+        return "never"
+    secs = max(0, int((time.time() if now is None else now) - ts))
+    if secs < 60:
+        return "just now"
+    m = secs // 60
+    if m < 60:
+        return f"{m}m ago"
+    h = m // 60
+    if h < 48:
+        return f"{h}h ago"
+    return f"{h // 24}d ago"
+
 
 # Ensure a forwarder exists for a container; return LAN port
 def _ensure_forwarder(novnc_port: int, container: str) -> int:
@@ -216,6 +281,7 @@ def _collect() -> list:
             title, url = _current_page(cdp_port)
         if running and novnc_port and name:
             lan_port = _ensure_forwarder(int(novnc_port), name)
+        last_ts, last_by = _last_interacted(e.get("last_used"), _VISITS.get(name))
         rows.append({
             "task_id": tid,
             "container": name,
@@ -228,8 +294,11 @@ def _collect() -> list:
             "warm_domain": e.get("warm_domain") or "",
             "title": title,
             "url": url,
+            "last_ts": last_ts,
+            "last_by": last_by,
         })
-    rows.sort(key=lambda r: (not r["running"], r["task_id"]))
+    # Running first, then most recently used first.
+    rows.sort(key=lambda r: (not r["running"], -r["last_ts"], r["task_id"]))
     return rows
 
 # HTML template (with fixed links: container bridge IP + HTTPS 3001)
@@ -316,6 +385,10 @@ def _render(rows: list, host: str) -> str:
             enter_link = f'<a class="enter" href="{enter_href}" target="_blank">Enter &rarr;</a>'
         else:
             enter_link = '<span class="enter off">Enter</span>'
+        last_ts = r.get("last_ts") or 0
+        last_text = _ago(last_ts) + (f" · {r['last_by']}" if last_ts else "")
+        last_title = (datetime.fromtimestamp(last_ts).strftime("%Y-%m-%d %H:%M:%S")
+                      if last_ts else "")
         pg_text = ""
         if r["title"] or r["url"]:
             pg_text = html.escape((r["title"] or r["url"])[:120])
@@ -325,6 +398,7 @@ def _render(rows: list, host: str) -> str:
             f'<td class="mono">{html.escape(str(r["task_id"]))}</td>'
             f'<td class="mono">{html.escape(str(r.get("container") or "")[:20])}</td>'
             f'<td>{html.escape(str(r.get("uptime") or "-"))}</td>'
+            f'<td title="{html.escape(last_title)}">{html.escape(last_text)}</td>'
             f'<td><span class="pill {warm_class}">{html.escape(str(warm_text))}</span></td>'
             f'<td class="pg" title="{html.escape(str(r.get("url") or ""))}">{pg_text}</td>'
             f"<td>{enter_link}</td>"
@@ -333,7 +407,7 @@ def _render(rows: list, host: str) -> str:
     table_html = (
         "<table><thead><tr>"
         "<th>State</th><th>Thread (task_id)</th><th>Container</th>"
-        "<th>Uptime</th><th>Kasada</th><th>Current page</th><th></th>"
+        "<th>Uptime</th><th>Last used</th><th>Kasada</th><th>Current page</th><th></th>"
         "</tr></thead><tbody>" + "".join(body_parts) + "</tbody></table>"
     )
     result = _PAGE.replace("{count}", str(sum(1 for r in rows if r.get("running")))).replace("{ttl}", str(ttl_val)).replace("{table}", table_html).replace("{state}", html.escape(str(STATE_FILE)))
@@ -378,6 +452,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(page_bytes)
 
 def main():
+    _load_visits()
     srv = ThreadingHTTPServer(("0.0.0.0", DASH_PORT), _Handler)
     print(f"Dashboard on http://0.0.0.0:{DASH_PORT}/ (links: container bridge IP + HTTPS {_HTTPS_PORT})", flush=True)
     srv.serve_forever()
