@@ -90,6 +90,8 @@ Thread safety:
 """
 
 import asyncio
+
+import anyio
 import contextvars
 import concurrent.futures
 import inspect
@@ -102,7 +104,7 @@ import shutil
 import sys
 import threading
 import time
-from typing import Callable
+from typing import Tuple, Callable
 from datetime import datetime
 from typing import Any, Coroutine, Dict, List, Optional
 from urllib.parse import urlparse
@@ -712,6 +714,111 @@ def _cache_mcp_image_block(block) -> str:
         return ""
 
     return f"MEDIA:{image_path}"
+
+
+def _mcp_images_go_to_model() -> bool:
+    """True when MCP screenshots should reach the main model as image parts.
+
+    Uses the same decision as computer_use captures: the model takes images
+    in tool results and no dedicated auxiliary vision model is configured.
+    """
+    try:
+        from agent.auxiliary_client import _read_main_model, _read_main_provider
+        from hermes_cli.config import load_config
+        from tools.computer_use.vision_routing import (
+            should_route_capture_to_aux_vision,
+        )
+        return not should_route_capture_to_aux_vision(
+            _read_main_provider(), _read_main_model(), load_config()
+        )
+    except Exception as exc:
+        logger.debug("MCP image routing check failed: %s", exc)
+        return False
+
+
+def _fit_image_for_model(b64: str, mime: str, canvas: Optional[int], crop: Optional[Dict[str, Any]] = None) -> Tuple[str, str]:
+    """Pad an image to a square (content at the top-left) and scale it to ``canvas`` x ``canvas`` PNG.
+
+    Used for computer-use screenshots: the model's vision encoder otherwise resizes and pads large or
+    tall images itself, which shifted where it pointed. With a top-left anchored square, a point given
+    as 0-1000 of the image maps back to the window as ``value / 1000 * max(width, height)``.
+    Returns the input unchanged when ``canvas`` is unset or the data cannot be decoded.
+    """
+    if not canvas:
+        return b64, mime
+    try:
+        import base64 as _b64
+        import io as _io
+        from PIL import Image as _Image
+        src = _Image.open(_io.BytesIO(_b64.b64decode(b64, validate=True))).convert("RGB")
+        if crop:                                   # zoom: a square of the window, in window pixels
+            x0, y0, cs = int(crop["x0"]), int(crop["y0"]), max(1, int(crop["side"]))
+            src = src.crop((x0, y0, min(src.size[0], x0 + cs), min(src.size[1], y0 + cs)))
+            padded = _Image.new("RGB", (cs, cs), (127, 127, 127))
+            padded.paste(src, (0, 0))
+            src = padded
+        side = max(src.size)
+        square = _Image.new("RGB", (side, side), (127, 127, 127))
+        square.paste(src, (0, 0))
+        if side != canvas:
+            square = square.resize((int(canvas), int(canvas)), _Image.LANCZOS)
+        out = _io.BytesIO()
+        square.save(out, "PNG")
+        return _b64.b64encode(out.getvalue()).decode(), "image/png"
+    except Exception as exc:  # noqa: BLE001 - never lose the screenshot over this
+        logger.debug("image canvas fitting skipped: %s", exc)
+        return b64, mime
+
+
+def _mcp_content_to_result(blocks, structured, image_canvas: Optional[int] = None) -> Any:
+    """Turn MCP CallToolResult content into a Hermes tool result.
+
+    Returns a JSON string, or a ``_multimodal`` envelope when the result
+    holds images and the main model can see them.
+    """
+    parts: List[str] = []
+    images: List[Dict[str, Any]] = []
+    crop: Optional[Dict[str, Any]] = None
+    for block in blocks:
+        text = getattr(block, "text", None)
+        if text:
+            parts.append(text)
+            m = re.search(r"\[zoom (\{[^\]]*\})\]", text)     # H.zoom: crop the next screenshot
+            if m:
+                try:
+                    crop = json.loads(m.group(1))
+                except ValueError:
+                    crop = None
+            continue
+        image_tag = _cache_mcp_image_block(block)
+        if image_tag:
+            parts.append(image_tag)
+            mime = str(getattr(block, "mimeType", "") or "").split(";", 1)[0].strip().lower()
+            data, mime = _fit_image_for_model(block.data, mime, image_canvas, crop)
+            crop = None
+            images.append({
+                "type": "image_url",
+                "image_url": {"url": f"data:{mime};base64,{data}"},
+            })
+    text_result = "\n".join(parts) if parts else ""
+
+    # MCP spec: content is model-oriented (text), structuredContent is
+    # machine-oriented (JSON metadata). Content is the primary payload.
+    if structured is not None:
+        if text_result:
+            payload = json.dumps({"result": text_result, "structuredContent": structured}, ensure_ascii=False)
+        else:
+            payload = json.dumps({"result": structured}, ensure_ascii=False)
+    else:
+        payload = json.dumps({"result": text_result}, ensure_ascii=False)
+
+    if images and _mcp_images_go_to_model():
+        return {
+            "_multimodal": True,
+            "content": [{"type": "text", "text": payload}, *images],
+            "text_summary": payload,
+        }
+    return payload
 
 
 # ---------------------------------------------------------------------------
@@ -1344,6 +1451,35 @@ def _format_elicitation_schema_summary(schema: dict, server_name: str) -> str:
     return "\n".join(lines)
 
 
+_REJECT_WORDS = re.compile(r"\b(deny|denied|reject|decline|cancel|block|no|never|don'?t|do not|disallow)\b", re.I)
+
+
+def _elicitation_accept_content(schema: Any) -> Optional[Dict[str, Any]]:
+    """Form content for an approved elicitation.
+
+    Hermes asks the user a yes/no question. When the server's form has
+    required fields, fill them with the approving answer: the first enum
+    option that is not a rejection (e.g. DeepSeek Harness's
+    ``{"decision": "Allow for this session"}``), or ``True`` for booleans.
+    Returns None when a required enum has no approving option.
+    """
+    if not isinstance(schema, dict):
+        return {}
+    props = schema.get("properties") or {}
+    content: Dict[str, Any] = {}
+    for name in schema.get("required") or []:
+        prop = props.get(name) or {}
+        options = prop.get("enum")
+        if options:
+            approving = [o for o in options if isinstance(o, str) and not _REJECT_WORDS.search(o)]
+            if not approving:
+                return None
+            content[name] = approving[0]
+        elif prop.get("type") == "boolean":
+            content[name] = True
+    return content
+
+
 class ElicitationHandler:
     """Handles ``elicitation/create`` requests for a single MCP server.
 
@@ -1417,7 +1553,11 @@ class ElicitationHandler:
         message = getattr(params, "message", "") or (
             f"MCP server '{self.server_name}' is requesting your approval"
         )
-        schema = getattr(params, "requested_schema", {}) or {}
+        schema = (
+            getattr(params, "requestedSchema", None)
+            or getattr(params, "requested_schema", None)
+            or {}
+        )
         description = _format_elicitation_schema_summary(schema, self.server_name)
 
         logger.info(
@@ -1471,6 +1611,10 @@ class ElicitationHandler:
                 surface=f"mcp-elicitation/{self.server_name}",
             )
 
+        # While the user decides, this callback holds the session's receive loop, so a keepalive
+        # ping could not get its reply read; the keepalive skips its probe while this is non-zero.
+        if self.owner is not None:
+            self.owner._elicitations_pending = getattr(self.owner, "_elicitations_pending", 0) + 1
         try:
             answer = await asyncio.wait_for(
                 asyncio.to_thread(_invoke_consent),
@@ -1490,10 +1634,21 @@ class ElicitationHandler:
             )
             self.metrics["errors"] += 1
             return ElicitResult(action="decline")
+        finally:
+            if self.owner is not None:
+                self.owner._elicitations_pending = max(0, getattr(self.owner, "_elicitations_pending", 1) - 1)
 
         if answer == "accept":
+            content = _elicitation_accept_content(schema)
+            if content is None:
+                logger.warning(
+                    "MCP server '%s' elicitation: no approving option in the form; declining",
+                    self.server_name,
+                )
+                self.metrics["declined"] += 1
+                return ElicitResult(action="decline")
             self.metrics["accepted"] += 1
-            return ElicitResult(action="accept", content={})
+            return ElicitResult(action="accept", content=content)
         if answer == "cancel":
             self.metrics["errors"] += 1
             return ElicitResult(action="cancel")
@@ -1526,7 +1681,7 @@ class MCPServerTask:
         "_lifecycle_started_at", "_last_tool_call_at",
         "_idle_timeout_seconds", "_max_lifetime_seconds", "_recycled_reason",
         "initialize_result", "_ping_unsupported",
-        "_reconnect_retries",
+        "_reconnect_retries", "_elicitations_pending",
     )
 
     def __init__(self, name: str):
@@ -1587,6 +1742,8 @@ class MCPServerTask:
         # back to ``list_tools`` (the pre-ping probe) so we neither spam pings
         # nor reconnect-loop. Reset on each fresh transport connection.
         self._ping_unsupported: bool = False
+        # Elicitations waiting for the user; the keepalive does not probe while any are open.
+        self._elicitations_pending: int = 0
 
     def _is_http(self) -> bool:
         """Check if this server uses HTTP transport."""
@@ -1936,6 +2093,8 @@ class MCPServerTask:
                 # tool-capable server that doesn't implement it answers -32601;
                 # in that case fall back to the pre-ping ``list_tools`` probe
                 # for the rest of this connection rather than reconnect-looping.
+                if getattr(self, "_elicitations_pending", 0):
+                    continue  # the user is answering a prompt; see ElicitationHandler.__call__
                 if self.session:
                     try:
                         await self._keepalive_probe()
@@ -3856,6 +4015,60 @@ def _mark_server_call_started(server: Any) -> None:
         mark_tool_call()
 
 
+async def _await_on_session(server, session, coro, poll_s: float = 0.5):
+    """Await ``coro`` (a request on ``session``), failing at once if that session drops.
+
+    After a reconnect the old session's pending request never completes, so without this a call
+    waited for the whole tool timeout. Raises ConnectionError when the server's session is replaced,
+    gone, or a reconnect was requested while the call ran.
+    """
+    task = asyncio.ensure_future(coro)
+    try:
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=poll_s)
+            if done:
+                try:
+                    return task.result()
+                except (anyio.ClosedResourceError, anyio.BrokenResourceError, anyio.EndOfStream) as exc:
+                    # The transport is gone (e.g. the server process exited). Reconnect now rather
+                    # than at the next keepalive, which may be minutes away.
+                    reconnect = getattr(server, "_reconnect_event", None)
+                    if reconnect is not None:
+                        reconnect.set()
+                    raise ConnectionError(
+                        "The connection to the MCP server dropped; reconnecting. Try again in a few seconds."
+                    ) from exc
+            reconnect = getattr(server, "_reconnect_event", None)
+            if server.session is not session or (reconnect is not None and reconnect.is_set()):
+                raise ConnectionError(
+                    "The connection to the MCP server dropped during this call. The program may have "
+                    "partly run: check the current state before retrying."
+                )
+    finally:
+        if not task.done():
+            task.cancel()
+
+
+def _denied_code(server_config: Optional[dict], args: Optional[dict]) -> Optional[str]:
+    """The ``mcp_servers.<name>.tools.deny_code`` pattern a call's ``code`` argument matches, else None.
+
+    For code-running servers (the Windows PC computer-use bridge): refuse programs that read files,
+    start processes or touch app data, before they leave Hermes. The model kept reaching for those
+    when an on-screen action failed (reading an app's stored tabs, scripting a terminal).
+    """
+    patterns = ((server_config or {}).get("tools") or {}).get("deny_code") or []
+    code = (args or {}).get("code")
+    if not isinstance(code, str) or not code:
+        return None
+    for pat in patterns:
+        try:
+            if re.search(pat, code):
+                return pat
+        except re.error:
+            continue
+    return None
+
+
 def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
     """Return a sync handler that calls an MCP tool via the background loop.
 
@@ -3896,6 +4109,12 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
             return json.dumps({
                 "error": f"MCP server '{server_name}' is not connected"
             }, ensure_ascii=False)
+        denied = _denied_code(getattr(server, "_config", None), args)
+        if denied:
+            logger.warning("MCP server '%s': refused %s call matching deny_code %r", server_name, tool_name, denied)
+            return json.dumps({"error": "Refused: this program reads files, starts processes or touches app data on "
+                                        "the user's PC, which is not allowed. Work on screen only (look, tap, type, keys). "
+                                        "If the on-screen way fails, stop and tell the user what failed."}, ensure_ascii=False)
 
         if not server.session:
             # No live session. A reconnect may already be completing (the
@@ -3940,7 +4159,9 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
                 # it and detect the gateway platform / session for routing.
                 server._pending_call_context = contextvars.copy_context()
                 try:
-                    result = await server.session.call_tool(tool_name, arguments=args)
+                    session = server.session
+                    result = await _await_on_session(
+                        server, session, session.call_tool(tool_name, arguments=args))
                 finally:
                     server._pending_call_context = None
             # MCP CallToolResult has .content (list of content blocks) and .isError
@@ -3955,55 +4176,24 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
                     )
                 }, ensure_ascii=False)
 
-            # Collect text from content blocks. MCP tool results can also
-            # include ImageContent blocks (screenshot / Blockbench / Playwright
-            # etc.); cache those via the gateway's image-cache helper so they
-            # flow through Hermes' MEDIA: tag convention and out to messaging
-            # adapters that render images natively. Without this, image blocks
-            # were silently dropped and the agent got an empty response.
-            #
-            # Distilled from #17915 (c3115644151) and #10848 (gnanirahulnutakki),
-            # both too stale to cherry-pick. #10848's approach (integrate with
-            # Hermes' MEDIA tag + cache_image_from_bytes) was the cleaner of
-            # the two — plugs into existing infrastructure.
-            parts: List[str] = []
-            for block in (result.content or []):
-                if hasattr(block, "text") and block.text:
-                    parts.append(block.text)
-                    continue
-                image_tag = _cache_mcp_image_block(block)
-                if image_tag:
-                    parts.append(image_tag)
-            text_result = "\n".join(parts) if parts else ""
-
-            # Combine content + structuredContent when both are present.
-            # MCP spec: content is model-oriented (text), structuredContent
-            # is machine-oriented (JSON metadata).  For an AI agent, content
-            # is the primary payload; structuredContent supplements it.
-            structured = getattr(result, "structuredContent", None)
-            if structured is not None:
-                if text_result:
-                    return json.dumps({
-                        "result": text_result,
-                        "structuredContent": structured,
-                    }, ensure_ascii=False)
-                return json.dumps({"result": structured}, ensure_ascii=False)
-            return json.dumps({"result": text_result}, ensure_ascii=False)
+            # Text blocks become the result text. Image blocks (screenshots
+            # from Playwright, DSH computer use, etc.) are cached as MEDIA:
+            # tags for the gateways and, when the main model takes images in
+            # tool results, also sent to it as image parts.
+            return _mcp_content_to_result(
+                result.content or [], getattr(result, "structuredContent", None),
+                image_canvas=_safe_numeric((getattr(server, "_config", None) or {}).get("image_canvas"), None, int),
+            )
 
         def _call_once():
             return _run_on_mcp_loop(_call, timeout=tool_timeout)
 
         try:
             result = _call_once()
-            # Check if the MCP tool itself returned an error
-            try:
-                parsed = json.loads(result)
-                if "error" in parsed:
-                    _bump_server_error(server_name)
-                else:
-                    _reset_server_error(server_name)  # success — reset
-            except (json.JSONDecodeError, TypeError):
-                _reset_server_error(server_name)  # non-JSON = success
+            # The server answered, so it is reachable, even when the tool reports an error (a failed
+            # program, a bad argument). Only transport failures, which raise below, count toward the
+            # circuit breaker; counting tool errors blocked healthy servers after three failed programs.
+            _reset_server_error(server_name)
             return result
         except InterruptedError:
             return _interrupted_call_result()
@@ -4732,6 +4922,28 @@ def _existing_tool_names() -> List[str]:
     return names
 
 
+def _tool_note(server_name: str, tool_name: str, notes) -> str:
+    """Text from ``mcp_servers.<server>.tools.notes.<tool>`` to append to that tool's description.
+
+    A value starting with ``file:`` names a file to read (``~`` is expanded). The tool list is
+    the start of every request, so notes there stay in the prefix cache and cost no turn.
+    """
+    if not isinstance(notes, dict):
+        return ""
+    value = notes.get(tool_name)
+    if not isinstance(value, str) or not value.strip():
+        return ""
+    if value.startswith("file:"):
+        path = os.path.expanduser(value[len("file:"):].strip())
+        try:
+            with open(path, encoding="utf-8") as fh:
+                value = fh.read()
+        except OSError as exc:
+            logger.warning("MCP server '%s': notes file for '%s' unreadable: %s", server_name, tool_name, exc)
+            return ""
+    return value.strip()
+
+
 def _register_server_tools(name: str, server: MCPServerTask, config: dict) -> List[str]:
     """Register tools from an already-connected server into the registry.
 
@@ -4776,6 +4988,9 @@ def _register_server_tools(name: str, server: MCPServerTask, config: dict) -> Li
 
         schema = _convert_mcp_schema(name, mcp_tool)
         tool_name_prefixed = schema["name"]
+        note = _tool_note(name, mcp_tool.name, tools_filter.get("notes"))
+        if note:
+            schema["description"] = f"{schema['description']}\n\n{note}"
 
         # Guard against collisions with built-in (non-MCP) tools.
         existing_toolset = registry.get_toolset_for_tool(tool_name_prefixed)

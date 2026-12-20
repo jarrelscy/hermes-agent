@@ -63,6 +63,16 @@ _POLL_INTERVAL_S = 2.0
 _TERM_GRACE_S = 3.0
 
 
+def _log(message: str) -> None:
+    """Record why the watchdog stopped a server (its own stderr may go nowhere)."""
+    try:
+        path = os.path.join(os.path.expanduser(os.environ.get("HERMES_HOME", "~/.hermes")), "logs", "mcp_watchdog.log")
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} pid {os.getpid()}: {message}\n")
+    except OSError:
+        pass
+
+
 def _is_orphaned(original_ppid: int, parent_create_time: float, getppid=os.getppid) -> bool:
     """Mirrors ``tui_gateway.slash_worker._is_orphaned`` exactly.
 
@@ -80,7 +90,9 @@ def _is_orphaned(original_ppid: int, parent_create_time: float, getppid=os.getpp
     try:
         if not psutil.pid_exists(original_ppid):
             return True
-        return psutil.Process(original_ppid).create_time() != parent_create_time
+        # Start times are floats computed in two processes; allow for rounding noise. A reused PID
+        # has a start time seconds or more away.
+        return abs(psutil.Process(original_ppid).create_time() - parent_create_time) > 1.0
     except psutil.Error:
         return True
 
@@ -121,6 +133,7 @@ def _terminate_process_group(proc: subprocess.Popen) -> None:
 def _watchdog_loop(proc: subprocess.Popen, original_ppid: int, parent_create_time: float) -> None:
     while proc.poll() is None:
         if _is_orphaned(original_ppid, parent_create_time):
+            _log(f"parent {original_ppid} gone or replaced; stopping MCP server pid {proc.pid}")
             _terminate_process_group(proc)
             return
         time.sleep(_POLL_INTERVAL_S)

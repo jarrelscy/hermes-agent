@@ -256,6 +256,10 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
             pass
         stable_parts.append(_cu_guidance)
 
+    if "browser_snapshot" in agent.valid_tool_names:
+        from agent.prompt_builder import BROWSER_GUIDANCE
+        stable_parts.append(BROWSER_GUIDANCE)
+
     nous_subscription_prompt = _r.build_nous_subscription_prompt(agent.valid_tool_names)
     if nous_subscription_prompt:
         stable_parts.append(nous_subscription_prompt)

@@ -843,6 +843,21 @@ def run_conversation(
             # The signature field helps maintain reasoning continuity
             api_messages.append(api_msg)
 
+        # Only the most recent screenshots from tool results go to the model;
+        # older ones become a text placeholder (computer-use loops otherwise
+        # carry every screenshot for the rest of the session).
+        if getattr(agent, "_drop_old_tool_steps", False):
+            try:
+                from agent.context_compressor import drop_old_tool_steps
+                api_messages = drop_old_tool_steps(api_messages)
+            except Exception as exc:  # never block a turn on this
+                logger.debug("dropping old tool steps skipped: %s", exc)
+        try:
+            from agent.context_compressor import prune_old_tool_images
+            api_messages = prune_old_tool_images(api_messages, keep=4, step=12)
+        except Exception as exc:  # never block a turn on this
+            logger.debug("screenshot pruning skipped: %s", exc)
+
         # Build the final system message: cached prompt + ephemeral system prompt.
         # Ephemeral additions are API-call-time only (not persisted to session DB).
         # External recall context is injected into the user message, not the system

@@ -879,8 +879,11 @@ class VoiceReceiver:
         """Try to infer user_id for an unmapped SSRC.
 
         When the bot rejoins a voice channel, Discord may not resend
-        SPEAKING events for users already speaking.  If exactly one
-        allowed user is in the channel, map the SSRC to them.
+        SPEAKING events for users already speaking.  Only when the one
+        member in the channel besides the bot is an allowed user is the
+        SSRC mapped to them; with anyone else present (a non-allowed member
+        could be the speaker) the audio stays unattributed and is dropped
+        until Discord's SPEAKING event confirms who it is.
         """
         try:
             channel = self._vc.channel
@@ -888,11 +891,9 @@ class VoiceReceiver:
                 return 0
             bot_id = self._vc.user.id if self._vc.user else 0
             allowed = self._allowed_user_ids
-            candidates = [
-                m.id for m in channel.members
-                if m.id != bot_id and (not allowed or str(m.id) in allowed)
-            ]
-            if len(candidates) == 1:
+            others = [m.id for m in channel.members if m.id != bot_id]
+            candidates = [uid for uid in others if not allowed or str(uid) in allowed]
+            if len(others) == 1 and len(candidates) == 1:
                 uid = candidates[0]
                 self._ssrc_to_user[ssrc] = uid
                 logger.info("Auto-mapped ssrc=%d -> user=%d (sole allowed member)", ssrc, uid)
@@ -1141,6 +1142,10 @@ class DiscordAdapter(BasePlatformAdapter):
         self._voice_realtime: Dict[int, Any] = {}  # guild_id -> RealtimeVoiceSession
         self._voice_realtime_sources: Dict[int, Any] = {}  # guild_id -> StreamingAudioSource
         self._voice_realtime_tasks: Dict[int, Any] = {}  # guild_id -> VoiceTaskManager
+        # Approval prompts posted in a voice-linked thread, answerable by voice:
+        # approval id ("a1", ...) -> {"guild_id", "session_key", "view"}.
+        self._voice_approvals: Dict[str, Dict[str, Any]] = {}
+        self._voice_approval_seq = 0
         # Voice requests posted into a text thread wait here (session key -> futures) until the
         # thread has nothing left to process.
         self._voice_turn_waiters: Dict[str, List[asyncio.Future]] = {}
@@ -1399,6 +1404,7 @@ class DiscordAdapter(BasePlatformAdapter):
                 adapter_self._voice_autojoin_task = asyncio.create_task(
                     adapter_self._run_voice_auto_join()
                 )
+                asyncio.create_task(adapter_self._start_test_hook())
 
             @self._client.event
             async def on_message(message: DiscordMessage):
@@ -3525,6 +3531,17 @@ class DiscordAdapter(BasePlatformAdapter):
             pass
         return 0
 
+    async def _start_test_hook(self) -> None:
+        """Start the localhost test hook when ``discord.test_hook.enabled`` is set (see test_hook.py)."""
+        try:
+            try:
+                from .test_hook import maybe_start
+            except ImportError:
+                from test_hook import maybe_start
+            await maybe_start(self)
+        except Exception:  # noqa: BLE001 - a test aid must never stop the adapter
+            logger.warning("[%s] test hook did not start", self.name, exc_info=True)
+
     # ── voice requests as messages in the linked text thread ──
     def _resolve_voice_turn_waiters(self, event: MessageEvent) -> None:
         """A turn finished: wake voice requests waiting on this session once nothing else is queued.
@@ -3541,7 +3558,7 @@ class DiscordAdapter(BasePlatformAdapter):
             if not fut.done():
                 fut.set_result(True)
 
-    async def voice_message_to_thread(self, source, text: str) -> "asyncio.Future":
+    async def voice_message_to_thread(self, source, text: str, media=None) -> "asyncio.Future":
         """Post a voice request in its linked text channel and handle it as a message from the speaker.
 
         The request goes through the normal message path (busy-session queueing, /stop, the chat's
@@ -3550,18 +3567,23 @@ class DiscordAdapter(BasePlatformAdapter):
         name = source.user_name or "voice"
         echo = f"🎙️ **{name}:** {text}"
         echo = echo[:2000].replace("@everyone", "@\u200beveryone").replace("@here", "@\u200bhere")
-        try:
-            await self.send(source.chat_id, echo)
-        except Exception:
-            logger.debug("voice request echo failed", exc_info=True)
+        async def _echo():
+            try:
+                await self.send(source.chat_id, echo)
+            except Exception:
+                logger.debug("voice request echo failed", exc_info=True)
+        asyncio.ensure_future(_echo())           # off the critical path: the request is handled at once
         parent_id = getattr(source, "parent_chat_id", None) or None
+        media = list(media or [])
         event = MessageEvent(
             text=text,
-            message_type=MessageType.TEXT,
+            message_type=MessageType.PHOTO if media else MessageType.TEXT,
             source=source,
             auto_skill=self._resolve_channel_skills(source.chat_id, parent_id),
             channel_prompt=self._resolve_channel_prompt(source.chat_id, parent_id),
             steer_when_busy=True,
+            media_urls=[p for p, _ in media],
+            media_types=[t for _, t in media],
         )
         fut = asyncio.get_running_loop().create_future()
         self._voice_turn_waiters.setdefault(self._text_batch_key(event), []).append(fut)
@@ -3612,6 +3634,7 @@ class DiscordAdapter(BasePlatformAdapter):
             allow_user=allow_user,
             on_activity=lambda: self._reset_voice_timeout(guild_id),
             ensure_playback=ensure_playback,
+            answer_approval=self.voice_answer_approval,
             name=f"{self.name}:{guild_id}",
         )
         self._voice_realtime[guild_id] = session
@@ -6471,10 +6494,80 @@ class DiscordAdapter(BasePlatformAdapter):
                     )
             msg = await channel.send(**send_kwargs)
             view._message = msg  # store for on_timeout expiration editing
+            try:
+                await self._voice_announce_approval(target_id, session_key, command, reason_display, view,
+                                                    alt_chat_id=chat_id)
+            except Exception:
+                logger.debug("voice approval announce failed", exc_info=True)
             return SendResult(success=True, message_id=str(msg.id))
 
         except Exception as e:
             return SendResult(success=False, error=str(e))
+
+    # ── approvals answered by voice (``voice.mode: realtime``) ──
+    async def _voice_announce_approval(self, chat_id, session_key: str, command: str,
+                                       description: str, view, alt_chat_id=None) -> None:
+        """An approval prompt went to the text thread linked to a realtime voice call: tell the voice model,
+        so it can ask the user out loud and answer with ``voice_answer_approval``."""
+        realtime = getattr(self, "_voice_realtime", {}) or {}
+        targets = {str(chat_id), str(alt_chat_id if alt_chat_id is not None else chat_id)}
+        guild_id = next((g for g, ch in (getattr(self, "_voice_text_channels", {}) or {}).items()
+                         if str(ch) in targets and realtime.get(g) is not None), None)
+        if guild_id is None:
+            return
+        self._voice_approval_seq += 1
+        aid = f"a{self._voice_approval_seq}"
+        self._voice_approvals[aid] = {"guild_id": guild_id, "session_key": session_key, "view": view}
+
+        async def on_resolved(outcome: str) -> None:       # button click or prompt expiry
+            entry = self._voice_approvals.pop(aid, None)
+            session = realtime.get(entry["guild_id"]) if entry else None
+            if session is not None:
+                await session.approval_closed(aid, outcome)
+
+        view._voice_on_resolved = on_resolved
+        await realtime[guild_id].approval_requested(aid, command, description)
+
+    async def voice_answer_approval(self, approval_id: str, choice: str, speaker_id: int) -> Dict[str, Any]:
+        """Resolve a pending approval with the user's spoken answer, the way its button does."""
+        entry = self._voice_approvals.get(approval_id)
+        if entry is None:
+            return {"error": f"approval {approval_id} is no longer pending", "closed": True}
+        view, session_key = entry["view"], entry["session_key"]
+        if getattr(view, "resolved", False):
+            self._voice_approvals.pop(approval_id, None)
+            return {"error": f"approval {approval_id} was already answered", "closed": True}
+        if choice not in ("once", "session", "deny"):
+            return {"error": "choice must be once, session or deny"}
+        # Approvals of one session are answered oldest first (the gateway queue is FIFO, like the buttons).
+        older = [a for a, e in self._voice_approvals.items()
+                 if e["session_key"] == session_key and not getattr(e["view"], "resolved", False)
+                 and int(a[1:]) < int(approval_id[1:])]
+        if older:
+            return {"error": f"answer {older[0]} first"}
+        if getattr(view, "require_admin", False) and str(speaker_id) not in getattr(view, "admin_user_ids", set()):
+            return {"error": "the speaker is not allowed to approve commands"}
+        view.resolved = True
+        self._voice_approvals.pop(approval_id, None)
+        for child in getattr(view, "children", []):
+            child.disabled = True
+        label = {"once": "Approved once", "session": "Approved for session", "deny": "Denied"}[choice]
+        msg = getattr(view, "_message", None)
+        if msg is not None:
+            try:
+                embed = msg.embeds[0] if msg.embeds else None
+                if embed is not None:
+                    embed.set_footer(text=f"{label} by voice")
+                await msg.edit(embed=embed, view=view)
+            except Exception:
+                logger.debug("voice approval: prompt edit failed", exc_info=True)
+        from tools.approval import resolve_gateway_approval
+        count = resolve_gateway_approval(session_key, choice)
+        logger.info("Voice resolved %d approval(s) for session %s (choice=%s, speaker=%s)",
+                    count, session_key, choice, speaker_id)
+        if not count:
+            return {"error": "the request had already timed out or been answered", "closed": True}
+        return {"ok": True, "approval_id": approval_id, "choice": choice}
 
     async def send_slash_confirm(
         self, chat_id: str, title: str, message: str, session_key: str,
@@ -7739,6 +7832,15 @@ def _define_discord_view_classes() -> None:
                 )
             except Exception as exc:
                 logger.error("Failed to resolve gateway approval from button: %s", exc)
+            await self._notify_voice(label)
+
+        async def _notify_voice(self, outcome: str) -> None:
+            hook = getattr(self, "_voice_on_resolved", None)
+            if hook is not None:
+                try:
+                    await hook(outcome)
+                except Exception:
+                    logger.debug("voice approval close note failed", exc_info=True)
 
         @discord.ui.button(label="Allow Once", style=discord.ButtonStyle.green)
         async def allow_once(
@@ -7780,6 +7882,7 @@ def _define_discord_view_classes() -> None:
                     await msg.edit(embed=embed, view=self)
                 except Exception:
                     pass  # message deleted or too old to edit
+            await self._notify_voice("the prompt expired with no answer (denied)")
 
     class SlashConfirmView(discord.ui.View):
         """Three-button view for generic slash-command confirmations.

@@ -1867,10 +1867,46 @@ def describe_task_webtop(task_id: Optional[str]) -> str:
     else:
         where = (f"Your thread's webtop is {name} (currently stopped; the "
                  f"browser tools restart it and may assign new ports).")
-    return ("[Webtop] " + where + " The terminal exports it as "
-            "$HERMES_WEBTOP_CONTAINER / $HERMES_WEBTOP_CDP_URL. Other "
+    # Steer page work to the browser_* tools. Advertising the CDP URL for the
+    # terminal made the model hand-write websocket CDP clients on every turn
+    # (10x slower, and `curl | python` trips command approval, which stalls
+    # voice requests). The env vars stay exported for diagnostics.
+    return ("[Webtop] " + where + " The browser_* tools and computer_use "
+            "already drive this webtop's Chrome and desktop: use them for "
+            "page work (browser_console runs JavaScript, browser_cdp sends "
+            "any raw CDP method). Don't write CDP/websocket scripts in the "
+            "terminal; it exports $HERMES_WEBTOP_CONTAINER / "
+            "$HERMES_WEBTOP_CDP_URL only for diagnostics. Other "
             "hermes-wt-* containers and ports belong to other threads; "
             "don't use them, even if earlier notes mention them.")
+
+
+_CDP_SCRIPT_RE = re.compile(
+    r"HERMES_WEBTOP_CDP_URL|webSocketDebuggerUrl|/devtools/(?:page|browser)/"
+    r"|:922[23]/json|/json/(?:list|version|new)\b",
+    re.I)
+
+CDP_SCRIPTING_HINT = (
+    "This command talks to the webtop's Chrome over raw CDP. The browser_* "
+    "tools already do that with no script: browser_navigate (returns a "
+    "snapshot), browser_console(expression=...) for JavaScript, browser_cdp "
+    "for any other CDP method. Use them instead of terminal scripts.")
+
+
+def cdp_scripting_hint(command: str, entry: Optional[Dict] = None) -> str:
+    """Nudge for a terminal command that hand-drives the webtop Chrome via CDP.
+
+    Returns ``CDP_SCRIPTING_HINT`` when ``command`` uses the thread's CDP URL
+    or port, or DevTools HTTP/websocket endpoints; ``""`` otherwise.
+    """
+    if not command:
+        return ""
+    if _CDP_SCRIPT_RE.search(command):
+        return CDP_SCRIPTING_HINT
+    port = (entry or {}).get("cdp_port")
+    if port and re.search(rf"(?:127\.0\.0\.1|localhost):{int(port)}\b", command):
+        return CDP_SCRIPTING_HINT
+    return ""
 
 
 _CONTAINER_RE = re.compile(r"hermes-wt-[0-9a-f]{12}")

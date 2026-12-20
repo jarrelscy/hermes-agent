@@ -99,3 +99,15 @@ class TestCodingContextBlock:
         monkeypatch.setenv("TERMINAL_CWD", str(tmp_path))
         agent = _make_agent(valid_tool_names=[], platform="cli")
         assert "coding agent" not in _stable_prompt(agent)
+
+
+class TestBrowserGuidance:
+    def test_injected_with_browser_tools(self):
+        agent = _make_agent(valid_tool_names=["browser_snapshot", "browser_click"], platform="cli")
+        stable = _stable_prompt(agent)
+        assert "# Browser work" in stable
+        assert "diff=true" in stable
+
+    def test_absent_without_browser_tools(self):
+        agent = _make_agent(valid_tool_names=["read_file"], platform="cli")
+        assert "# Browser work" not in _stable_prompt(agent)

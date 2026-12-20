@@ -240,7 +240,10 @@ def _detect_environment(env: str) -> bool:
         # kanban toolset. Mirror the same signals the kanban tools themselves
         # gate on (``tools/kanban_tools.py``) so the offer filter agrees with
         # tool availability.
-        if os.getenv("HERMES_KANBAN_TASK") or os.getenv("HERMES_KANBAN_BOARD"):
+        # Only HERMES_KANBAN_TASK marks a dispatcher-spawned worker (which also gets BOARD). The gateway's
+        # kanban watcher sets HERMES_KANBAN_BOARD in its own process for a moment during auto-decompose;
+        # counting that made the skills index (and so every cached prompt prefix) differ between processes.
+        if os.getenv("HERMES_KANBAN_TASK"):
             result = True
         else:
             try:

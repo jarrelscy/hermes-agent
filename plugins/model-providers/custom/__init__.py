@@ -53,7 +53,10 @@ class CustomProfile(ProviderProfile):
             _effort = (reasoning_config.get("effort") or "").strip().lower()
             _enabled = reasoning_config.get("enabled", True)
             if _effort == "none" or _enabled is False:
-                extra_body["think"] = False
+                extra_body["think"] = False                     # Ollama
+                # vLLM / SGLang chat templates (DeepSeek, Qwen, GLM) read these; without them the
+                # server keeps thinking on and "none" still produced ~150-450 reasoning tokens.
+                extra_body["chat_template_kwargs"] = {"thinking": False, "enable_thinking": False}
             elif _effort:
                 top_level["reasoning_effort"] = _effort
 

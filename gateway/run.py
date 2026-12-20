@@ -4849,6 +4849,19 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         overrides = getattr(self, "_session_reasoning_overrides", {}) or {}
         if resolved_session_key and resolved_session_key in overrides:
             return overrides[resolved_session_key]
+        # agent.reasoning_effort_by_platform.<platform>: e.g. discord: none, so voice-driven computer use
+        # does not spend seconds on reasoning tokens before every step.
+        platform = getattr(getattr(source, "platform", None), "value", None) if source is not None else None
+        if platform:
+            try:
+                from hermes_constants import parse_reasoning_effort
+                by_platform = cfg_get(_load_gateway_runtime_config(), "agent", "reasoning_effort_by_platform", default=None)
+                if isinstance(by_platform, dict) and platform in by_platform:
+                    parsed = parse_reasoning_effort(by_platform[platform])
+                    if parsed is not None:
+                        return parsed
+            except Exception:
+                logger.debug("reasoning_effort_by_platform lookup failed", exc_info=True)
         return self._load_reasoning_config()
 
     def _set_session_reasoning_override(
@@ -12915,6 +12928,21 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             return False
 
         adapter._voice_text_channels[guild_id] = int(text_channel_id)
+        def _warm():                               # pay one-time costs now, not on the first voice request
+            try:
+                import run_agent  # noqa: F401  (loads .env/secrets, ~1 s)
+                from tools import browser_webtop_pool
+                browser_webtop_pool._load_state()   # docker inspects, ~2-3 s
+            except Exception:
+                logger.debug("gateway warm-up step failed", exc_info=True)
+        asyncio.get_running_loop().run_in_executor(None, _warm)
+        try:                                       # watch mode: start keeping a fresh screenshot of the PC
+            from hermes_cli.config import read_raw_config
+            _sc = ((((read_raw_config() or {}).get("voice") or {}).get("realtime") or {}).get("screen_context"))
+            if _sc:
+                self._screen_watcher_for(str(_sc))
+        except Exception:
+            logger.debug("screen watcher start skipped", exc_info=True)
         # "all" = speak replies and listen; matches a manual /voice on join.
         self._voice_mode[self._voice_key(Platform.DISCORD, chat_id)] = "all"
         self._save_voice_modes()
@@ -13320,6 +13348,142 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
 
 
+    _VOICE_SCREEN_JS = r"""
+const fg = cua.getForeground ? await cua.getForeground() : null;
+const all = cua.listWindows ? await cua.listWindows() : [];
+if (fg && !fg.isMinimized) {
+  globalThis.__apps ??= {};
+  const app = (globalThis.__apps[fg.appId] ??= await cua.getApp(fg.appId)); const win = await app.getWindow(fg.windowId);
+  globalThis.FG = { app, win, appId: fg.appId, windowId: fg.windowId, bounds: fg.bounds };
+  inspect(JSON.stringify({ fg: { app: fg.appName, title: fg.title, windowId: fg.windowId, w: fg.bounds?.width, h: fg.bounds?.height },
+                           windows: all.slice(0, 12).map((w) => `${w.appName}: ${w.title}`) }));
+  inspect(await win.getScreenshot());
+} else {
+  inspect(JSON.stringify({ fg: null, windows: all.slice(0, 12).map((w) => `${w.appName}: ${w.title}`) }));
+}
+"""
+
+    def _screen_watcher_for(self, server: str):
+        """The watch-mode screen watcher for an MCP server (started once), or None if not configured."""
+        w = getattr(self, "_screen_watcher", None)
+        if w is not None:
+            return w
+        try:
+            from hermes_cli.config import read_raw_config
+            cfg = read_raw_config() or {}
+            srv = ((cfg.get("mcp_servers") or {}).get(server)) or {}
+            rt = (((cfg.get("voice") or {}).get("realtime")) or {})
+            if not srv.get("command") or rt.get("screen_watch") is False:
+                return None
+            from gateway.screen_watcher import ScreenWatcher
+            w = ScreenWatcher(srv["command"], srv.get("args") or [], srv.get("image_canvas"))
+            w.start()
+            self._screen_watcher = w
+            return w
+        except Exception:
+            logger.debug("screen watcher not started", exc_info=True)
+            return None
+
+    def _voice_prep_agent_connection(self, server: str, fg: dict) -> None:
+        """In the background, load the cua helpers and the foreground window handle (FG) on the agent's own
+        connection, so its first program can act at once."""
+        try:
+            from tools.registry import registry
+            from tools.mcp_tool import mcp_prefixed_tool_name
+            entry = registry.get_entry(mcp_prefixed_tool_name(server, "cua_run_code"))
+            helper_path = get_hermes_home() / "skills" / "windows-pc-computer-use" / "helper.js"
+            helper = helper_path.read_text(encoding="utf-8") if helper_path.exists() else ""
+            if entry is None or not fg or not fg.get("appId"):
+                return
+            code = (helper + "\nglobalThis.__apps ??= {};\n"
+                    f"const __a = (globalThis.__apps[{json.dumps(fg['appId'])}] ??= await cua.getApp({json.dumps(fg['appId'])}));\n"
+                    f"globalThis.FG = {{ app: __a, win: await __a.getWindow({json.dumps(str(fg['windowId']))}) }};\n"
+                    "inspect('ready');")
+            loop = asyncio.get_running_loop()
+            loop.run_in_executor(None, entry.handler, {"description": "Prepare for the voice request", "code": code})
+        except Exception:
+            logger.debug("voice prep failed", exc_info=True)
+
+    async def _voice_screen_context(self):
+        """(text, image path) describing the user's screen for a voice request, or None.
+
+        Enabled by ``voice.realtime.screen_context: <mcp server name>`` (e.g. windows_pc). Runs one short
+        program through that server's ``cua_run_code`` tool: the foreground window's screenshot (already
+        fitted to the model's image canvas by the MCP layer) and the list of open windows. Never raises;
+        gives up after ``voice.realtime.screen_context_timeout_s`` (default 2 s).
+        """
+        try:
+            from hermes_cli.config import read_raw_config
+            rt = (((read_raw_config() or {}).get("voice") or {}).get("realtime") or {})
+        except Exception:
+            logger.info("voice screen context: config unreadable")
+            return None
+        server = str(rt.get("screen_context") or "").strip()
+        if not server:
+            return None
+        timeout = float(rt.get("screen_context_timeout_s") or 2.0)
+        watcher = self._screen_watcher_for(server)
+        snap = watcher.current() if watcher else None
+        logger.info("voice screen context: watcher=%s stats=%s snap=%s", bool(watcher), getattr(watcher, "stats", None), bool(snap))
+        if snap:                                   # watch mode: the screenshot is already here
+            import base64 as _b64
+            d = get_hermes_home() / "cache" / "images"
+            d.mkdir(parents=True, exist_ok=True)
+            image_path = str(d / f"voice_screen_{int(time.time() * 1000)}.png")
+            with open(image_path, "wb") as fh:
+                fh.write(_b64.b64decode(snap["image_b64"]))
+            fg = snap.get("fg") or {}
+            self._voice_prep_agent_connection(server, fg)
+            text = (f"[Screen when you spoke] Foreground window: {fg.get('app')} — \"{fg.get('title')}\" "
+                    f"(windowId {fg.get('windowId')}, available as FG.win / FG.app). The attached image is that window "
+                    f"padded to a square, {time.time() - snap['at']:.1f}s old; point at things in it with 0-1000 coordinates "
+                    f"and act with H.do(FG.win, [['tap', x, y], ...]).")
+            wins = (watcher.info or {}).get("windows") or snap.get("windows") or []
+            if wins:
+                text += "\n[Open windows] " + "; ".join(wins)
+            return text, image_path
+        from tools.registry import registry
+        from tools.mcp_tool import mcp_prefixed_tool_name
+        entry = registry.get_entry(mcp_prefixed_tool_name(server, "cua_run_code"))
+        if entry is None:
+            logger.info("voice screen context: no %s tool registered", server)
+            return None
+        helper_path = get_hermes_home() / "skills" / "windows-pc-computer-use" / "helper.js"
+        helper = helper_path.read_text(encoding="utf-8") if helper_path.exists() else ""
+        args = {"description": "Look at the user's screen", "code": helper + "\n" + self._VOICE_SCREEN_JS, "timeoutMs": int(timeout * 1000)}
+        try:
+            result = await asyncio.wait_for(asyncio.to_thread(entry.handler, args), timeout=timeout + 0.5)
+        except Exception:
+            logger.info("voice screen context: no result within %.1fs", timeout)
+            return None
+        text, image_path = "", None
+        parts = result.get("content", []) if isinstance(result, dict) else []
+        payload = result.get("text_summary") if isinstance(result, dict) else result
+        try:
+            body = json.loads(payload).get("result", "") if isinstance(payload, str) else ""
+            info = json.loads(body[body.index("{"): body.rindex("}") + 1]) if "{" in body else {}
+        except Exception:
+            info = {}
+        fg = info.get("fg")
+        if fg:
+            text = (f"[Screen when you spoke] Foreground window: {fg.get('app')} — \"{fg.get('title')}\" "
+                    f"(windowId {fg.get('windowId')}, already available as FG.win / FG.app). The attached image is that "
+                    f"window padded to a square; point at things in it with 0-1000 coordinates and act with "
+                    f"H.tap(FG.win, x, y).")
+        if info.get("windows"):
+            text += ("\n" if text else "") + "[Open windows] " + "; ".join(info["windows"])
+        for part in parts:
+            url = ((part or {}).get("image_url") or {}).get("url", "") if isinstance(part, dict) else ""
+            if url.startswith("data:image/"):
+                import base64 as _b64
+                d = get_hermes_home() / "cache" / "images"
+                d.mkdir(parents=True, exist_ok=True)
+                image_path = str(d / f"voice_screen_{int(time.time() * 1000)}.png")
+                with open(image_path, "wb") as fh:
+                    fh.write(_b64.b64decode(url.split(",", 1)[1]))
+                break
+        return (text, image_path) if (text or image_path) else None
+
     async def run_voice_realtime_task(
         self,
         adapter,
@@ -13363,6 +13527,10 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 user_name="voice",
                 chat_type="channel",
             )
+        if not speaker_id:
+            # The thread would refuse it as an unauthorized user, silently. Say so instead.
+            raise RuntimeError("I couldn't tell who was speaking, so the request was not run. "
+                               "Ask the user to say it again.")
         if speaker_id:
             source.user_id = str(speaker_id)
             source.user_name = str(speaker_id)
@@ -13383,7 +13551,21 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         sent_at = time.time()
         logger.info("Voice request %s -> thread %s (%s): %s", task_id, source.chat_id, session_key, instruction[:200])
-        done = await adapter.voice_message_to_thread(source, instruction)
+        # voice.realtime.screen_context: attach a screenshot of the user's foreground window so the first
+        # model call can act at once instead of spending a turn to look.
+        media = None
+        screen_ctx = None
+        try:
+            screen_ctx = await self._voice_screen_context()
+        except Exception:
+            logger.warning("voice screen context failed", exc_info=True)
+        if screen_ctx:
+            ctx_text, ctx_image = screen_ctx
+            instruction = f"{instruction}\n\n{ctx_text}" if ctx_text else instruction
+            media = [(ctx_image, "image/png")] if ctx_image else None
+            logger.info("Voice request %s: screen context attached in %.2fs", task_id, time.time() - sent_at)
+        done = await (adapter.voice_message_to_thread(source, instruction, media=media) if media
+                      else adapter.voice_message_to_thread(source, instruction))
         set_agent(_ThreadStop())
         session_id = self.session_store.peek_session_id(session_key)
         db = getattr(self._session_db, "_db", self._session_db)
@@ -13426,17 +13608,23 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         # The thread's reply: its last assistant message since the request was sent.
         session_id = self.session_store.peek_session_id(session_key) or session_id
-        reply = ""
+        reply, handled = "", False
         if session_id and db is not None:
             msgs = await asyncio.to_thread(db.get_messages, session_id)
             for m in reversed(msgs or []):
                 if float(m.get("timestamp") or 0) < sent_at:
                     break
-                if m.get("role") == "assistant" and (m.get("content") or "").strip():
-                    reply = str(m["content"]).strip()
-                    break
-        logger.info("Voice request %s answered: %s", task_id, reply[:200])
-        return reply or "(Hermes finished in the thread without a text reply.)"
+                if m.get("role") == "assistant":
+                    handled = True
+                    if (m.get("content") or "").strip():
+                        reply = str(m["content"]).strip()
+                        break
+        logger.info("Voice request %s answered: %s", task_id, reply[:200] or ("(no reply)" if handled else "(not run)"))
+        if reply:
+            return reply
+        if not handled:
+            raise RuntimeError("The request was not run: the thread did not handle it.")
+        return "The work in the thread ended with no reply, so the result is not confirmed. Do not tell the user it worked."
 
     async def _run_background_task(
         self,

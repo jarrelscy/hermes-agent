@@ -524,7 +524,8 @@ class TestAgainstMockServer:
         assert server.replies_started == 1                           # ignored: the turn went on by itself
         assert server.emitted("response.output_audio_transcript.done")[0]["transcript"] == "No tasks running."
         update = server.sent("session.update")[0]["session"]
-        assert {t["name"] for t in update["tools"]} == {"do_in_thread", "task_status", "cancel_task", "list_tasks"}
+        assert {t["name"] for t in update["tools"]} == {"do_in_thread", "task_status", "cancel_task", "list_tasks",
+                                                        "answer_approval"}
 
     def test_background_computer_task_reports_back(self):
         agent = MagicMock()
@@ -669,13 +670,53 @@ class TestRunnerTask:
         assert handles[-1] is None
         assert stopped == ["777"]                                     # cancelling sends /stop to the thread
 
-    def test_no_text_reply(self):
+    def test_tool_work_without_a_text_reply_is_not_reported_as_success(self):
+        sessions = {"agent:main:discord:channel:777:42": "20261115_chat"}
+        runner, adapter, sent, _ = self._runner(sessions, [])
+
+        async def thread_works_silently(source, text):
+            fut = asyncio.get_running_loop().create_future()
+            adapter_msgs.append({"sid": "20261115_chat", "role": "assistant", "timestamp": time.time(),
+                                 "content": "", "tool_calls": [{"function": {"name": "terminal"}}]})
+            fut.set_result(True)
+            return fut
+        adapter_msgs = []
+        runner._session_db = SimpleNamespace(get_messages=lambda sid: [m for m in adapter_msgs if m["sid"] == sid])
+        adapter.voice_message_to_thread = thread_works_silently
+
+        async def main():
+            return await runner.run_voice_realtime_task(adapter, 5, "x", "t1", lambda *a: None, lambda a: None,
+                                                        speaker_id=42)
+
+        out = asyncio.run(main())
+        assert "no reply" in out and "not confirmed" in out
+
+    def test_request_the_thread_never_handled_fails(self):
+        sessions = {"agent:main:discord:channel:777:42": "20261115_chat"}
+        runner, adapter, sent, _ = self._runner(sessions, [])
+
+        async def ignored(source, text):
+            fut = asyncio.get_running_loop().create_future()
+            fut.set_result(True)                      # e.g. refused as unauthorized: nothing in the session
+            return fut
+        adapter.voice_message_to_thread = ignored
+
+        async def main():
+            return await runner.run_voice_realtime_task(adapter, 5, "x", "t1", lambda *a: None, lambda a: None,
+                                                        speaker_id=42)
+
+        with pytest.raises(RuntimeError, match="not run"):
+            asyncio.run(main())
+
+    def test_unknown_speaker_is_refused_before_posting(self):
         runner, adapter, sent, _ = self._runner({}, [])
 
         async def main():
             return await runner.run_voice_realtime_task(adapter, 5, "x", "t1", lambda *a: None, lambda a: None)
 
-        assert "without a text reply" in asyncio.run(main())
+        with pytest.raises(RuntimeError, match="who was speaking"):
+            asyncio.run(main())
+        assert sent == []
 
 
 class TestThreadWaiters:
@@ -929,3 +970,283 @@ class TestVoiceSteer:
         assert "first person" in text
         assert "You cannot do any work yourself" not in text
         assert "do_in_thread" in text
+
+
+# ---------------------------------------------------------------------------
+# approvals answered by voice
+# ---------------------------------------------------------------------------
+
+def _offline_session(answer=None, **cfg):
+    """A session that never connects: notes land in the backlog."""
+    config = RealtimeVoiceConfig(url="ws://127.0.0.1:9/v1/realtime", api_key_env="", **cfg)
+    tasks = VoiceTaskManager(None, lambda *a: asyncio.sleep(0))
+    return RealtimeVoiceSession(config, StreamingAudioSource(), tasks, answer_approval=answer, name="t")
+
+
+class TestVoiceApprovalSession:
+    def test_answer_approval_tool_is_offered_and_instructions_forbid_self_approval(self):
+        from plugins.platforms.discord import realtime_voice as rv
+        names = [t["name"] for t in rv.TOOLS]
+        assert "answer_approval" in names
+        tool = next(t for t in rv.TOOLS if t["name"] == "answer_approval")
+        assert tool["parameters"]["properties"]["choice"]["enum"] == ["once", "session", "deny"]
+        text = rv.APPROVAL_INSTRUCTIONS
+        assert "answer_approval" in text and "Never" in text
+
+    def test_instructions_sent_to_the_server_include_the_approval_rules(self):
+        async def main():
+            server = await MockRealtimeServer(replies=[]).start()
+            session, _, _, _ = make_session(server, instructions="Custom prompt.")
+            await session.start()
+            await wait_for(lambda: server.sessions and "answer_approval" in server.sessions[0].instructions)
+            mock = server.sessions[0]
+            await session.stop()
+            await server.stop()
+            return mock
+
+        mock = run(main())
+        assert mock.instructions.startswith("Custom prompt.")
+        assert any(t.get("name") == "answer_approval" for t in mock.tools)
+
+    def test_approval_request_becomes_a_spoken_note(self):
+        async def main():
+            session = _offline_session()
+            await session.approval_requested("a1", "Allow access to Slack?", "MCP server windows_pc asks for consent")
+            return session
+
+        session = run(main())
+        assert session._speak_pending
+        note = session._note_backlog[-1]
+        assert note.startswith("[Approval needed] a1")
+        assert "Slack" in note and "windows_pc" in note
+
+    def test_answer_refused_until_the_user_has_spoken(self):
+        calls = []
+
+        async def answer(aid, choice, speaker):
+            calls.append((aid, choice, speaker))
+            return {"ok": True}
+
+        async def main():
+            session = _offline_session(answer)
+            await session.approval_requested("a1", "rm -rf /tmp/x", "dangerous")
+            before = await session.call_tool("answer_approval", {"choice": "once"})
+            await session._interrupted()            # the user takes the floor and answers
+            session.last_speaker_id = 42
+            after = await session.call_tool("answer_approval", {"choice": "once"})
+            again = await session.call_tool("answer_approval", {"choice": "once"})
+            return before, after, again
+
+        before, after, again = run(main())
+        assert "error" in before
+        assert calls == [("a1", "once", 42)]
+        assert after.get("ok") is True
+        assert "error" in again                    # nothing pending any more
+
+    def test_unclear_or_permanent_choice_is_refused(self):
+        calls = []
+
+        async def answer(aid, choice, speaker):
+            calls.append(choice)
+            return {"ok": True}
+
+        async def main():
+            session = _offline_session(answer)
+            await session.approval_requested("a1", "x", "y")
+            await session._interrupted()
+            out = [await session.call_tool("answer_approval", {"choice": c}) for c in ("always", "maybe", "")]
+            return out
+
+        out = run(main())
+        assert all("error" in o for o in out)
+        assert calls == []
+
+    def test_no_pending_approval_is_an_error(self):
+        async def main():
+            session = _offline_session(lambda *a: asyncio.sleep(0, {"ok": True}))
+            await session._interrupted()
+            return await session.call_tool("answer_approval", {"choice": "deny"})
+
+        assert "error" in run(main())
+
+    def test_approval_closed_elsewhere_is_noted_and_forgotten(self):
+        async def main():
+            session = _offline_session()
+            await session.approval_requested("a1", "x", "y")
+            await session.approval_closed("a1", "approved with the button")
+            return session
+
+        session = run(main())
+        assert "a1" not in session.approvals
+        assert "approved with the button" in session._note_backlog[-1]
+
+
+def _voice_adapter(monkeypatch, require_admin=False, admins=()):
+    from plugins.platforms.discord import adapter as mod
+
+    adapter = mod.DiscordAdapter.__new__(mod.DiscordAdapter)
+    adapter._voice_text_channels = {5: 777}
+    adapter._voice_approvals = {}
+    adapter._voice_approval_seq = 0
+    announced = []
+
+    class FakeSession:
+        async def approval_requested(self, aid, what, why):
+            announced.append(("req", aid, what, why))
+
+        async def approval_closed(self, aid, outcome):
+            announced.append(("closed", aid, outcome))
+
+    adapter._voice_realtime = {5: FakeSession()}
+    view = SimpleNamespace(resolved=False, require_admin=require_admin, admin_user_ids=set(admins),
+                           session_key="agent:main:discord:thread:777", children=[SimpleNamespace(disabled=False)],
+                           _message=None)
+    return adapter, view, announced
+
+
+class TestVoiceApprovalAdapter:
+    def test_approval_in_the_voice_thread_is_announced(self, monkeypatch):
+        adapter, view, announced = _voice_adapter(monkeypatch)
+        run(adapter._voice_announce_approval("777", view.session_key, "Allow Slack?", "consent", view))
+        assert announced == [("req", "a1", "Allow Slack?", "consent")]
+        assert adapter._voice_approvals["a1"]["view"] is view
+
+    def test_approval_in_another_channel_is_not_announced(self, monkeypatch):
+        adapter, view, announced = _voice_adapter(monkeypatch)
+        run(adapter._voice_announce_approval("999", view.session_key, "x", "y", view))
+        assert announced == [] and adapter._voice_approvals == {}
+
+    def test_voice_answer_resolves_like_the_button(self, monkeypatch):
+        import tools.approval as ap
+        adapter, view, _ = _voice_adapter(monkeypatch)
+        resolved = []
+        monkeypatch.setattr(ap, "resolve_gateway_approval",
+                            lambda key, choice, **kw: resolved.append((key, choice)) or 1)
+        run(adapter._voice_announce_approval("777", view.session_key, "x", "y", view))
+        out = run(adapter.voice_answer_approval("a1", "session", 42))
+        assert out.get("ok") is True
+        assert resolved == [(view.session_key, "session")]
+        assert view.resolved and all(c.disabled for c in view.children)
+        # a second answer (or a late button click) does nothing
+        out2 = run(adapter.voice_answer_approval("a1", "once", 42))
+        assert "error" in out2 and len(resolved) == 1
+
+    def test_voice_answer_on_an_already_clicked_prompt_does_nothing(self, monkeypatch):
+        import tools.approval as ap
+        adapter, view, _ = _voice_adapter(monkeypatch)
+        resolved = []
+        monkeypatch.setattr(ap, "resolve_gateway_approval",
+                            lambda key, choice, **kw: resolved.append((key, choice)) or 1)
+        run(adapter._voice_announce_approval("777", view.session_key, "x", "y", view))
+        view.resolved = True
+        assert "error" in run(adapter.voice_answer_approval("a1", "once", 42))
+        assert resolved == []
+
+    def test_admin_gate_applies_to_the_speaker(self, monkeypatch):
+        import tools.approval as ap
+        adapter, view, _ = _voice_adapter(monkeypatch, require_admin=True, admins={"7"})
+        resolved = []
+        monkeypatch.setattr(ap, "resolve_gateway_approval",
+                            lambda key, choice, **kw: resolved.append((key, choice)) or 1)
+        run(adapter._voice_announce_approval("777", view.session_key, "x", "y", view))
+        assert "error" in run(adapter.voice_answer_approval("a1", "once", 42))
+        assert resolved == [] and not view.resolved
+        assert run(adapter.voice_answer_approval("a1", "once", 7)).get("ok") is True
+
+    def test_later_approval_must_wait_for_the_earlier_one(self, monkeypatch):
+        import tools.approval as ap
+        adapter, view, _ = _voice_adapter(monkeypatch)
+        view2 = SimpleNamespace(**{**vars(view), "children": [SimpleNamespace(disabled=False)]})
+        resolved = []
+        monkeypatch.setattr(ap, "resolve_gateway_approval",
+                            lambda key, choice, **kw: resolved.append((key, choice)) or 1)
+        run(adapter._voice_announce_approval("777", view.session_key, "x", "y", view))
+        run(adapter._voice_announce_approval("777", view.session_key, "x2", "y2", view2))
+        assert "error" in run(adapter.voice_answer_approval("a2", "once", 42))
+        assert resolved == []
+
+    def test_button_click_closes_the_voice_approval(self, monkeypatch):
+        adapter, view, announced = _voice_adapter(monkeypatch)
+        run(adapter._voice_announce_approval("777", view.session_key, "x", "y", view))
+        run(view._voice_on_resolved("Approved once"))
+        assert announced[-1] == ("closed", "a1", "Approved once")
+        assert "a1" not in adapter._voice_approvals
+
+    def test_realtime_session_gets_the_answer_callback(self):
+        src = open("plugins/platforms/discord/adapter.py").read()
+        assert "answer_approval=" in src and "_voice_announce_approval(" in src
+
+
+class TestSsrcInference:
+    """An unmapped SSRC is only attributed to the allowed user when nobody else could be speaking."""
+
+    def _receiver(self, member_ids, allowed):
+        from plugins.platforms.discord.adapter import VoiceReceiver
+
+        r = VoiceReceiver.__new__(VoiceReceiver)
+        r._vc = SimpleNamespace(user=SimpleNamespace(id=1),
+                                channel=SimpleNamespace(members=[SimpleNamespace(id=i) for i in member_ids]))
+        r._allowed_user_ids = set(allowed)
+        r._ssrc_to_user = {}
+        r._lock = threading.Lock()
+        return r
+
+    def test_sole_member_who_is_allowed_is_inferred(self):
+        r = self._receiver([1, 42], {"42"})
+        assert r._infer_user_for_ssrc(99) == 42
+        assert r._ssrc_to_user[99] == 42
+
+    def test_no_inference_when_a_stranger_is_in_the_call(self):
+        r = self._receiver([1, 42, 666], {"42"})
+        assert r._infer_user_for_ssrc(99) == 0
+        assert 99 not in r._ssrc_to_user
+
+    def test_no_inference_with_several_members_and_no_allowlist(self):
+        r = self._receiver([1, 42, 666], set())
+        assert r._infer_user_for_ssrc(99) == 0
+
+    def test_no_inference_when_two_allowed_users_are_present(self):
+        r = self._receiver([1, 42, 43], {"42", "43"})
+        assert r._infer_user_for_ssrc(99) == 0
+
+
+class TestVoiceScreenContext:
+    """voice.realtime.screen_context: the request arrives with a screenshot of the user's foreground window."""
+
+    def _runner(self, ctx):
+        import gateway.run as gr
+        runner = gr.GatewayRunner.__new__(gr.GatewayRunner)
+        runner.config = None
+        runner.session_store = SimpleNamespace(_generate_session_key=lambda s: "k", peek_session_id=lambda k: "sid")
+        db = []
+        runner._session_db = SimpleNamespace(get_messages=lambda sid: db)
+        sent = []
+
+        class Adapter:
+            _voice_text_channels = {5: 777}
+            _voice_sources = {}
+            _client = SimpleNamespace(get_channel=lambda cid: SimpleNamespace(name="general"),
+                                      get_guild=lambda gid: SimpleNamespace(get_member=lambda uid: None))
+
+            async def voice_message_to_thread(self, source, text, media=None):
+                sent.append((text, media))
+                db.append({"role": "assistant", "content": "ok", "timestamp": time.time() + 1})
+                fut = asyncio.get_running_loop().create_future(); fut.set_result(True); return fut
+
+        async def fake_ctx():
+            return ctx
+        runner._voice_screen_context = fake_ctx
+        return runner, Adapter(), sent
+
+    def test_screenshot_and_window_line_are_attached(self, tmp_path):
+        img = tmp_path / "s.png"; img.write_bytes(b"png")
+        runner, adapter, sent = self._runner(("[Screen] Foreground: Notepad", str(img)))
+        asyncio.run(runner.run_voice_realtime_task(adapter, 5, "type hi", "t1", lambda *a: None, lambda a: None, speaker_id=42))
+        text, media = sent[0]
+        assert text.startswith("type hi") and "[Screen] Foreground: Notepad" in text
+        assert media == [(str(img), "image/png")]
+
+    def test_no_context_sends_plain_request(self):
+        runner, adapter, sent = self._runner(None)
+        asyncio.run(runner.run_voice_realtime_task(adapter, 5, "type hi", "t1", lambda *a: None, lambda a: None, speaker_id=42))
+        assert sent[0] == ("type hi", None)

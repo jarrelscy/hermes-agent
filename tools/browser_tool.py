@@ -232,6 +232,40 @@ MIN_FIRST_OPEN_TIMEOUT = 120
 # Max tokens for snapshot content before summarization
 SNAPSHOT_SUMMARIZE_THRESHOLD = 8000
 
+# Last raw snapshot per (task, full) so browser_snapshot(diff=True) can return only what changed.
+_LAST_SNAPSHOT: Dict[tuple, str] = {}
+_REF_IN_LINE = re.compile(r"(,\s*)?\bref=e\d+\b(,\s*)?")
+
+
+def _snapshot_line_key(line: str) -> str:
+    """A snapshot line with its ref id removed (refs are renumbered on every snapshot)."""
+    key = _REF_IN_LINE.sub(lambda m: ", " if m.group(1) and m.group(2) else "", line)
+    return key.replace(" []", "").rstrip()
+
+
+def _snapshot_diff(prev: str, cur: str, max_chars: int = SNAPSHOT_SUMMARIZE_THRESHOLD) -> str:
+    """Lines added (+) and removed (-) between two snapshots, ignoring ref renumbering.
+
+    Added lines keep their current refs, so they can be clicked straight away."""
+    import difflib
+    a = prev.splitlines()
+    b = cur.splitlines()
+    sm = difflib.SequenceMatcher(None, [_snapshot_line_key(x) for x in a],
+                                 [_snapshot_line_key(x) for x in b], autojunk=False)
+    out: List[str] = []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            continue
+        out.extend("- " + x.strip() for x in a[i1:i2])
+        out.extend("+ " + x for x in b[j1:j2])
+    if not out:
+        return "No changes since the last snapshot."
+    text = (f"Changes since the last snapshot ({sum(l.startswith('+') for l in out)} added, "
+            f"{sum(l.startswith('-') for l in out)} removed; '+' lines carry current refs):\n" + "\n".join(out))
+    if len(text) > max_chars:
+        text = text[:max_chars] + "\n[diff truncated - call browser_snapshot without diff for the full page]"
+    return text
+
 # Commands that legitimately return empty stdout (e.g. close, record).
 _EMPTY_OK_COMMANDS: frozenset = frozenset({"close", "record"})
 
@@ -1862,6 +1896,11 @@ BROWSER_TOOL_SCHEMAS = [
                     "type": "boolean",
                     "description": "If true, returns complete page content. If false (default), returns compact view with interactive elements only.",
                     "default": False
+                },
+                "diff": {
+                    "type": "boolean",
+                    "description": "If true, return only the lines that changed since the last snapshot of this page (or the snapshot from browser_navigate). Use it to check the result of a click or form fill without rereading the whole page. Added lines carry current refs.",
+                    "default": False
                 }
             },
             "required": []
@@ -2978,7 +3017,12 @@ def browser_navigate(url: str, task_id: Optional[str] = None) -> str:
             )
 
         # Include feature info on first navigation so model knows what's active
-        if is_first_nav and "features" in session_info:
+        # Stealth/proxy notes describe cloud providers (Browserbase etc.).
+        # A local Chromium or a CDP browser (the webtop pool) has neither, so
+        # the note would only be noise that sends the model chasing proxies.
+        _feat = session_info.get("features") or {}
+        if (is_first_nav and "features" in session_info
+                and not _feat.get("local") and not _feat.get("cdp_override")):
             features = session_info["features"]
             active_features = [k for k, v in features.items() if v]
             if not features.get("proxies"):
@@ -2995,6 +3039,8 @@ def browser_navigate(url: str, task_id: Optional[str] = None) -> str:
             if snap_result.get("success"):
                 snap_data = snap_result.get("data", {})
                 snapshot_text = snap_data.get("snapshot", "")
+                _LAST_SNAPSHOT[(nav_session_key, False)] = snapshot_text
+                _LAST_PAGE_URL[nav_session_key] = final_url
                 refs = snap_data.get("refs", {})
                 if len(snapshot_text) > SNAPSHOT_SUMMARIZE_THRESHOLD:
                     snapshot_text = _truncate_snapshot(snapshot_text)
@@ -3016,7 +3062,8 @@ def browser_navigate(url: str, task_id: Optional[str] = None) -> str:
 def browser_snapshot(
     full: bool = False,
     task_id: Optional[str] = None,
-    user_task: Optional[str] = None
+    user_task: Optional[str] = None,
+    diff: bool = False,
 ) -> str:
     """
     Get a text-based snapshot of the current page's accessibility tree.
@@ -3078,8 +3125,15 @@ def browser_snapshot(
             except Exception as _url_exc:
                 logger.debug("browser_snapshot: URL safety check failed (%s)", _url_exc)
 
+        _snap_key = (effective_task_id, bool(full))
+        _prev_snapshot = _LAST_SNAPSHOT.get(_snap_key)
+        _LAST_SNAPSHOT[_snap_key] = snapshot_text
+        is_diff = bool(diff and _prev_snapshot is not None)
+
         # Check if snapshot needs summarization
-        if len(snapshot_text) > SNAPSHOT_SUMMARIZE_THRESHOLD and user_task:
+        if is_diff:
+            snapshot_text = _snapshot_diff(_prev_snapshot, snapshot_text)
+        elif len(snapshot_text) > SNAPSHOT_SUMMARIZE_THRESHOLD and user_task:
             snapshot_text = _extract_relevant_content(snapshot_text, user_task)
         elif len(snapshot_text) > SNAPSHOT_SUMMARIZE_THRESHOLD:
             snapshot_text = _truncate_snapshot(snapshot_text)
@@ -3089,6 +3143,8 @@ def browser_snapshot(
             "snapshot": _redact_browser_output(snapshot_text),
             "element_count": len(refs) if refs else 0
         }
+        if is_diff:
+            response["diff"] = True
         _copy_fallback_warning(response, result)
 
         # Merge supervisor state (pending dialogs + frame tree) when a CDP
@@ -3111,6 +3167,89 @@ def browser_snapshot(
             "error": result.get("error", "Failed to get snapshot")
         }
         return json.dumps(_copy_fallback_warning(response, result), ensure_ascii=False)
+
+
+# After a click or key press, wait for the page to settle and report what
+# changed, so the model does not need a separate browser_snapshot round-trip
+# (and does not read a half-loaded page: search results, SPA routes and
+# consent banners often render a few hundred ms after the event).
+_LAST_PAGE_URL: Dict[str, str] = {}
+_SETTLE_JS = (
+    "new Promise(res=>{const t0=Date.now();let last=Date.now();"
+    "const o=new MutationObserver(()=>{last=Date.now()});"
+    "o.observe(document,{subtree:true,childList:true,characterData:true});"
+    "const tick=()=>{const n=Date.now();"
+    "if((document.readyState==='complete'&&n-last>=350)||n-t0>%d){o.disconnect();"
+    "res(JSON.stringify({url:location.href,title:document.title}))}"
+    "else setTimeout(tick,100)};setTimeout(tick,100)})"
+)
+_POST_ACTION_MAX_CHARS = 4000
+
+
+def _post_action_report_enabled() -> bool:
+    try:
+        from hermes_cli.config import read_raw_config
+        return is_truthy_value(
+            cfg_get(read_raw_config(), "browser", "snapshot_after_action"), default=True)
+    except Exception:
+        return True
+
+
+def _settle_page(session_key: str, max_wait_ms: int = 3000) -> Dict[str, str]:
+    """Wait until the DOM is quiet (or ``max_wait_ms``); return url/title.
+
+    A click that navigates destroys the evaluation context mid-wait, so one
+    retry runs in the new document. Returns {} when the page can't be read.
+    """
+    for _attempt in range(2):
+        res = _run_browser_command(session_key, "eval", [_SETTLE_JS % max_wait_ms],
+                                   timeout=max(5, max_wait_ms // 1000 + 4))
+        if res.get("success"):
+            raw = (res.get("data") or {}).get("result")
+            try:
+                info = json.loads(raw) if isinstance(raw, str) else (raw or {})
+                if isinstance(info, dict):
+                    return {"url": str(info.get("url") or ""), "title": str(info.get("title") or "")}
+            except Exception:
+                return {}
+        time.sleep(0.3)
+    return {}
+
+
+def _post_action_page_report(session_key: str, response: Dict[str, Any]) -> Dict[str, Any]:
+    """Add the settled page's url/title and its snapshot changes to ``response``.
+
+    Same page: ``changes`` holds the snapshot diff against the last snapshot
+    the model saw (with current refs). New page or no earlier snapshot:
+    ``snapshot`` holds the compact snapshot, truncated. Never raises.
+    """
+    if not _post_action_report_enabled():
+        return response
+    try:
+        info = _settle_page(session_key)
+        if info.get("url"):
+            response["url"] = info["url"]
+            response["title"] = info.get("title", "")
+        snap = _run_browser_command(session_key, "snapshot", ["-c"])
+        if not snap.get("success"):
+            return response
+        text = (snap.get("data") or {}).get("snapshot", "") or ""
+        key = (session_key, False)
+        prev = _LAST_SNAPSHOT.get(key)
+        prev_url = _LAST_PAGE_URL.get(session_key)
+        _LAST_SNAPSHOT[key] = text
+        if info.get("url"):
+            _LAST_PAGE_URL[session_key] = info["url"]
+        same_page = bool(prev is not None and info.get("url") and prev_url == info["url"])
+        if same_page:
+            response["changes"] = _redact_browser_output(
+                _snapshot_diff(prev, text, max_chars=_POST_ACTION_MAX_CHARS))
+        else:
+            response["snapshot"] = _redact_browser_output(
+                _truncate_snapshot(text, max_chars=_POST_ACTION_MAX_CHARS))
+    except Exception as e:
+        logger.debug("post-action page report failed: %s", e)
+    return response
 
 
 def browser_click(ref: str, task_id: Optional[str] = None) -> str:
@@ -3144,6 +3283,7 @@ def browser_click(ref: str, task_id: Optional[str] = None) -> str:
             "success": True,
             "clicked": ref
         }
+        _post_action_page_report(effective_task_id, response)
         return json.dumps(_copy_fallback_warning(response, result), ensure_ascii=False)
     else:
         response = {
@@ -3337,6 +3477,7 @@ def browser_press(key: str, task_id: Optional[str] = None) -> str:
             "success": True,
             "pressed": key
         }
+        _post_action_page_report(effective_task_id, response)
         return json.dumps(_copy_fallback_warning(response, result), ensure_ascii=False)
     else:
         response = {
@@ -3516,8 +3657,13 @@ _RISKY_BROWSER_EVAL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bnavigator\s*\.\s*(?:clipboard|credentials|serviceWorker)\b", re.I), "navigator sensitive API"),
     (re.compile(r"\b(?:fetch|XMLHttpRequest|WebSocket|EventSource)\s*\(", re.I), "network request"),
     (re.compile(r"\bnavigator\s*\.\s*sendBeacon\s*\(", re.I), "network beacon"),
-    (re.compile(r"\bdocument\s*\.\s*forms\b.*\bvalue\b", re.I | re.S), "form value extraction"),
-    (re.compile(r"\bquerySelector(?:All)?\s*\([^)]*(?:input|textarea|password)[^)]*\).*\bvalue\b", re.I | re.S), "form value extraction"),
+    # Secret fields only. Ordinary input values are already visible in
+    # browser_snapshot's accessibility tree, and blocking every `.value`
+    # broke routine work (clicking <input type=submit> by its label, filling
+    # or checking a search box) while protecting nothing.
+    (re.compile(r"(?:password|cc-(?:number|csc|exp)|\bcvc\b|\bcvv\b).*\.\s*value\b"
+                r"|\.\s*value\b.*(?:password|cc-(?:number|csc|exp)|\bcvc\b|\bcvv\b)",
+                re.I | re.S), "secret field value"),
 )
 _JS_STRING_LITERAL_RE = re.compile(
     r"""'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"|`(?:\\.|[^`\\])*`""",
@@ -3579,27 +3725,42 @@ def _decoded_js_string_literals(expression: str) -> list[str]:
     return [_decode_js_string_literal(match.group(0)) for match in _JS_STRING_LITERAL_RE.finditer(expression)]
 
 
+def _js_literal_chains(expression: str) -> list[str]:
+    """Decoded values of string literals joined with ``+`` (two or more)."""
+    lit = _JS_STRING_LITERAL_RE.pattern
+    chain_re = re.compile(rf"(?:{lit})(?:\s*\+\s*(?:{lit}))+", re.S)
+    chains = []
+    for m in chain_re.finditer(expression):
+        parts = _JS_STRING_LITERAL_RE.findall(m.group(0))
+        chains.append("".join(_decode_js_string_literal(p) for p in parts))
+    return chains
+
+
 def _sensitive_browser_eval_token_reason(expression: str) -> Optional[str]:
     """Return a risk reason for direct or quoted sensitive browser primitives.
 
     ``browser_console(expression=...)`` executes in the page origin.  A denylist
     that only searches direct spellings like ``document.cookie`` and ``fetch(``
     misses equivalent JavaScript property access such as ``document["cookie"]``
-    or ``globalThis["fetch"](...)``.  Treat sensitive primitive names as risky
-    whether they appear as identifiers or decoded string-literal property names.
-    Concatenating all string literals catches simple obfuscations like
-    ``document["coo" + "kie"]`` while the config opt-in preserves the escape
-    hatch for trusted pages.
+    or ``globalThis["fetch"](...)``.  Sensitive names count when they appear
+    in code as identifiers, as a whole string literal (a computed property
+    name), or inside a ``+``-joined chain of literals (``"coo" + "kie"``).
+
+    Text inside an ordinary string literal does not count: selectors and
+    labels such as ``'#cookie-banner button'`` or ``/Accept cookies/`` text
+    matches are how the agent dismisses consent banners, and blocking them
+    pushed it to hand-written CDP scripts that have no gate at all.
     """
-    string_literals = _decoded_js_string_literals(expression)
-    concatenated_literals = "".join(string_literals).lower()
+    code = _JS_STRING_LITERAL_RE.sub('""', expression)
+    string_literals = [lit.strip().lower() for lit in _decoded_js_string_literals(expression)]
+    chains = [c.lower() for c in _js_literal_chains(expression)]
     for token, reason in _SENSITIVE_BROWSER_EVAL_TOKENS:
-        if re.search(rf"\b{re.escape(token)}\b", expression, re.I):
+        if re.search(rf"\b{re.escape(token)}\b", code, re.I):
             return reason
         token_lower = token.lower()
-        if any(token_lower in literal.lower() for literal in string_literals):
+        if token_lower in string_literals:
             return reason
-        if token_lower in concatenated_literals:
+        if any(token_lower in chain for chain in chains):
             return reason
     return None
 
@@ -4855,7 +5016,8 @@ registry.register(
     toolset="browser",
     schema=_BROWSER_SCHEMA_MAP["browser_snapshot"],
     handler=lambda args, **kw: browser_snapshot(
-        full=args.get("full", False), task_id=kw.get("task_id"), user_task=kw.get("user_task")),
+        full=args.get("full", False), task_id=kw.get("task_id"), user_task=kw.get("user_task"),
+        diff=bool(args.get("diff", False))),
     check_fn=check_browser_requirements,
     emoji="📸",
 )

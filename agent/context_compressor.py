@@ -432,6 +432,67 @@ def _strip_image_parts_from_parts(parts: Any) -> Any:
     return out if had_image else None
 
 
+def _has_image_part(content: Any) -> bool:
+    return isinstance(content, list) and any(
+        isinstance(p, dict) and p.get("type") in {"image", "image_url", "input_image"}
+        for p in content
+    )
+
+
+def drop_old_tool_steps(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Requests already answered keep only the user's message and the assistant's text.
+
+    A request is answered once an assistant message with text and no tool calls follows it. Tool
+    calls and tool results before the last such message are dropped from what is sent to the model;
+    assistant text that came with a tool call is kept without the call. Everything after the last
+    final reply (the request in progress) is left as it is. Returns a new list.
+    """
+    last_final = -1
+    for i, m in enumerate(messages):
+        if m.get("role") == "assistant" and not m.get("tool_calls") and str(m.get("content") or "").strip():
+            last_final = i
+    if last_final < 0:
+        return list(messages)
+    out: List[Dict[str, Any]] = []
+    for i, m in enumerate(messages):
+        if i >= last_final:
+            out.append(m)
+            continue
+        role = m.get("role")
+        if role == "tool":
+            continue
+        if role == "assistant" and m.get("tool_calls"):
+            text = m.get("content")
+            if isinstance(text, str) and text.strip():
+                out.append({k: v for k, v in m.items() if k not in ("tool_calls", "function_call")})
+            continue
+        out.append(m)
+    return out
+
+
+def prune_old_tool_images(messages: List[Dict[str, Any]], keep: int = 2, step: int = 4) -> List[Dict[str, Any]]:
+    """Replace screenshots in older tool results with a text placeholder.
+
+    Computer-use loops attach a screenshot to most tool results, and each one
+    stays in context for the rest of the session. This keeps the most recent
+    ``keep`` to ``keep + step - 1`` tool images. The cutoff moves ``step``
+    images at a time, so the message prefix (and the server's prompt cache)
+    only changes once every ``step`` screenshots. Returns a new list; the
+    input messages are not modified. User-sent images are left alone.
+    """
+    image_idx = [i for i, m in enumerate(messages)
+                 if m.get("role") == "tool" and _has_image_part(m.get("content"))]
+    cutoff = max(0, ((len(image_idx) - keep) // step) * step) if step > 0 else max(0, len(image_idx) - keep)
+    if cutoff <= 0:
+        return messages
+    out = list(messages)
+    for i in image_idx[:cutoff]:
+        stripped = _strip_image_parts_from_parts(out[i].get("content"))
+        if stripped is not None:
+            out[i] = {**out[i], "content": stripped}
+    return out
+
+
 def _truncate_tool_call_args_json(args: str, head_chars: int = 200) -> str:
     """Shrink long string values inside a tool-call arguments JSON blob while
     preserving JSON validity.

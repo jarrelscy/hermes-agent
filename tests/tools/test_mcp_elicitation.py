@@ -294,3 +294,20 @@ class TestElicitationHandlerContextBridge:
             result = asyncio.run(handler(context=None, params=params))
 
         assert result.action == "decline"
+
+
+class TestRealSdkParams:
+    def test_accept_fills_decision_from_requestedSchema(self):
+        """The SDK names the field ``requestedSchema``; DeepSeek Harness requires
+        {"decision": <offered label>} on accept."""
+        from mcp.types import ElicitRequestFormParams
+        handler = ElicitationHandler("windows_pc", {"timeout": 5})
+        params = ElicitRequestFormParams(
+            message="Allow computer use to control Slack?",
+            requestedSchema={"type": "object", "required": ["decision"], "properties": {
+                "decision": {"type": "string", "enum": ["Allow for this session", "Deny"]}}},
+        )
+        with patch("tools.approval.request_elicitation_consent", return_value="accept"):
+            result = asyncio.run(handler(context=None, params=params))
+        assert result.action == "accept"
+        assert result.content == {"decision": "Allow for this session"}

@@ -53,7 +53,7 @@ class TestCustomReasoningWireShape:
         eb, tl = custom_profile.build_api_kwargs_extras(
             reasoning_config={"enabled": False}, model="glm-5.2"
         )
-        assert eb == {"think": False}
+        assert eb == {"think": False, "chat_template_kwargs": {"thinking": False, "enable_thinking": False}}
         assert tl == {}
 
     def test_effort_none_sends_think_false(self, custom_profile):
@@ -61,7 +61,7 @@ class TestCustomReasoningWireShape:
         eb, tl = custom_profile.build_api_kwargs_extras(
             reasoning_config={"enabled": True, "effort": "none"}, model="glm-5.2"
         )
-        assert eb == {"think": False}
+        assert eb == {"think": False, "chat_template_kwargs": {"thinking": False, "enable_thinking": False}}
         assert tl == {}
 
     @pytest.mark.parametrize(

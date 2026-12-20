@@ -257,6 +257,26 @@ def _merge_custom_provider_extra_body(agent, custom_providers: List[Dict[str, An
     agent.request_overrides = overrides
 
 
+def _platform_compression_threshold(compression_cfg: dict, platform) -> float:
+    """``compression.threshold``, or ``compression.by_platform.<platform>.threshold`` when set.
+
+    Lets one platform (e.g. Discord voice, whose session never resets) compact much earlier than
+    the global setting without changing CLI, Telegram or cron sessions.
+    """
+    try:
+        value = float(compression_cfg.get("threshold", 0.50))
+    except (TypeError, ValueError):
+        value = 0.50
+    by_platform = compression_cfg.get("by_platform")
+    entry = by_platform.get(str(platform or "")) if isinstance(by_platform, dict) else None
+    if isinstance(entry, dict) and entry.get("threshold") is not None:
+        try:
+            value = float(entry["threshold"])
+        except (TypeError, ValueError):
+            pass
+    return value
+
+
 def init_agent(
     agent,
     base_url: str = None,
@@ -1504,7 +1524,12 @@ def init_agent(
     _compression_cfg = _agent_cfg.get("compression", {})
     if not isinstance(_compression_cfg, dict):
         _compression_cfg = {}
-    compression_threshold = float(_compression_cfg.get("threshold", 0.50))
+    compression_threshold = _platform_compression_threshold(_compression_cfg, getattr(agent, "platform", None))
+    # compression.by_platform.<platform>.drop_old_tool_steps: answered requests are sent without their
+    # tool calls (see context_compressor.drop_old_tool_steps).
+    _plat_cmp = (_compression_cfg.get("by_platform") or {}) if isinstance(_compression_cfg.get("by_platform"), dict) else {}
+    _plat_cmp = _plat_cmp.get(str(getattr(agent, "platform", "") or "")) or {}
+    agent._drop_old_tool_steps = bool(_plat_cmp.get("drop_old_tool_steps")) if isinstance(_plat_cmp, dict) else False
     # Per-model/route compaction-threshold override. Codex gpt-5.4 / gpt-5.5
     # raise to 85% (the Codex backend caps both families at 272K, so the
     # default 50% would compact at ~136K — half the usable context). Gated by

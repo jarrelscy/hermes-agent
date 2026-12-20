@@ -134,3 +134,62 @@ class TestCacheMcpImageBlock:
         tag = _cache_mcp_image_block(block)
         assert tag.startswith("MEDIA:")
         assert tag.endswith(".jpg"), f"expected .jpg extension, got {tag!r}"
+
+
+class TestImagesReachTheModel:
+    """When the main model takes images in tool results, MCP screenshots go to it
+    as image parts (like computer_use captures) and not only as MEDIA paths."""
+
+    def _blocks(self):
+        b64 = base64.b64encode(_png_bytes()).decode("ascii")
+        return [SimpleNamespace(text="clicked Save"), SimpleNamespace(text=None, data=b64, mimeType="image/png")]
+
+    def test_multimodal_envelope_when_model_sees_images(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        from tools import mcp_tool
+        monkeypatch.setattr(mcp_tool, "_mcp_images_go_to_model", lambda: True)
+        out = mcp_tool._mcp_content_to_result(self._blocks(), None)
+        assert isinstance(out, dict) and out["_multimodal"] is True
+        kinds = [p["type"] for p in out["content"]]
+        assert kinds == ["text", "image_url"]
+        assert "clicked Save" in out["content"][0]["text"]
+        assert out["content"][1]["image_url"]["url"].startswith("data:image/png;base64,")
+        assert "clicked Save" in out["text_summary"] and "MEDIA:" in out["text_summary"]
+
+    def test_text_with_media_tag_when_model_is_text_only(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        import json
+        from tools import mcp_tool
+        monkeypatch.setattr(mcp_tool, "_mcp_images_go_to_model", lambda: False)
+        out = mcp_tool._mcp_content_to_result(self._blocks(), None)
+        result = json.loads(out)["result"]
+        assert "clicked Save" in result and "MEDIA:" in result
+
+    def test_text_only_result_unchanged(self, tmp_path, monkeypatch):
+        import json
+        from tools import mcp_tool
+        monkeypatch.setattr(mcp_tool, "_mcp_images_go_to_model", lambda: True)
+        out = mcp_tool._mcp_content_to_result([SimpleNamespace(text="ok")], {"a": 1})
+        assert json.loads(out) == {"result": "ok", "structuredContent": {"a": 1}}
+
+
+class TestElicitAcceptContent:
+    """Accepting a form elicitation fills required enum fields with the approving option
+    (DeepSeek Harness asks for {decision: <label>})."""
+
+    def test_picks_the_approving_label(self):
+        from tools.mcp_tool import _elicitation_accept_content
+        schema = {"type": "object", "required": ["decision"], "properties": {
+            "decision": {"type": "string", "enum": ["Deny", "Allow for this session"]}}}
+        assert _elicitation_accept_content(schema) == {"decision": "Allow for this session"}
+
+    def test_boolean_and_empty_schema(self):
+        from tools.mcp_tool import _elicitation_accept_content
+        assert _elicitation_accept_content({}) == {}
+        schema = {"type": "object", "required": ["ok"], "properties": {"ok": {"type": "boolean"}}}
+        assert _elicitation_accept_content(schema) == {"ok": True}
+
+    def test_only_rejecting_options_returns_none(self):
+        from tools.mcp_tool import _elicitation_accept_content
+        schema = {"type": "object", "required": ["d"], "properties": {"d": {"type": "string", "enum": ["Deny", "Cancel"]}}}
+        assert _elicitation_accept_content(schema) is None

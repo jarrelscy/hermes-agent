@@ -83,7 +83,7 @@ _SAFE_ACTIONS = frozenset({"capture", "wait", "list_apps"})
 # Actions that mutate user-visible state. Go through approval.
 _DESTRUCTIVE_ACTIONS = frozenset({
     "click", "double_click", "right_click", "middle_click",
-    "drag", "scroll", "type", "key", "set_value", "focus_app",
+    "drag", "scroll", "type", "key", "set_value", "focus_app", "launch_app",
 })
 
 # Hard-blocked key combinations. Mirrored from #4562 — these are destructive
@@ -295,6 +295,12 @@ class _NoopBackend(ComputerUseBackend):  # pragma: no cover
         self.calls.append(("focus_app", {"app": app, "raise": raise_window}))
         return ActionResult(ok=True, action="focus_app")
 
+    def launch_app(self, *, name: Optional[str] = None, urls: Optional[List[str]] = None,
+                   **kw) -> Dict[str, Any]:
+        self.calls.append(("launch_app", {"name": name, "urls": urls}))
+        return {"name": name, "pid": 4242, "windows": [
+            {"app_name": "Mousepad", "title": "Untitled 1 - Mousepad", "pid": 4242, "window_id": 77}]}
+
     def set_value(self, value: str, element: Optional[int] = None) -> ActionResult:
         self.calls.append(("set_value", {"value": value, "element": element}))
         return ActionResult(ok=True, action="set_value")
@@ -408,6 +414,8 @@ def _summarize_action(action: str, args: Dict[str, Any]) -> str:
         return f"key {args.get('keys', '')!r}"
     if action == "focus_app":
         return f"focus {args.get('app', '')!r}" + (" (raise)" if args.get("raise_window") else "")
+    if action == "launch_app":
+        return f"launch {args.get('app') or args.get('urls')!r}"
     return action
 
 
@@ -511,6 +519,9 @@ def _dispatch(backend: ComputerUseBackend, action: str, args: Dict[str, Any]) ->
     if action == "list_apps":
         apps = backend.list_apps()
         return json.dumps({"apps": apps, "count": len(apps)})
+
+    if action == "launch_app":
+        return _launch_app(backend, args, capture_after)
 
     if action == "focus_app":
         app = args.get("app")
@@ -992,6 +1003,49 @@ def _route_capture_through_aux_vision(
         "vision_analysis": analysis_text,
         "vision_analysis_routed_via": "auxiliary.vision",
     })
+
+
+def _launch_app(backend: ComputerUseBackend, args: Dict[str, Any], capture_after: bool) -> Any:
+    """Start a desktop app (or open URLs/files) and target its window.
+
+    Without this the model had to find the right user, DISPLAY and D-Bus
+    session to start an app from the terminal (10+ probing calls on the
+    webtop). cua-driver resolves the name against PATH and installed
+    .desktop entries and returns the new windows.
+    """
+    app = (args.get("app") or "").strip()
+    urls = args.get("urls") or []
+    if isinstance(urls, str):
+        urls = [urls]
+    if not app and not urls:
+        return json.dumps({"error": "launch_app requires `app` (name or command) or `urls`"})
+    fn = getattr(backend, "launch_app", None)
+    if fn is None:
+        return json.dumps({"error": "launch_app is not supported by this computer-use backend"})
+    info = fn(name=app or None, urls=list(urls) or None)
+    if not isinstance(info, dict):
+        info = {}
+    wins = [w for w in (info.get("windows") or []) if isinstance(w, dict)]
+    name = info.get("name") or app or "app"
+    msg = f"Launched {name} (pid {info.get('pid')})."
+    if wins:
+        titles = ", ".join(repr(w.get("title") or w.get("app_name") or "") for w in wins[:3])
+        msg += f" Windows: {titles}."
+        win = wins[0]
+        # Target the new window so type/key/capture go to it.
+        try:
+            if win.get("pid") is not None:
+                backend._active_pid = win.get("pid")
+            if win.get("window_id") is not None:
+                backend._active_window_id = win.get("window_id")
+            backend._last_app = win.get("app_name") or name
+            msg += " Subsequent actions target it."
+        except Exception:
+            pass
+    else:
+        msg += (" No window yet; capture(app=...) or focus_app once it appears.")
+    res = ActionResult(ok=True, action="launch_app", message=msg)
+    return _maybe_follow_capture(backend, res, capture_after)
 
 
 def _maybe_follow_capture(

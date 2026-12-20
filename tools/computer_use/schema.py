@@ -45,11 +45,15 @@ COMPUTER_USE_SCHEMA: Dict[str, Any] = {
                     "wait",
                     "list_apps",
                     "focus_app",
+                    "launch_app",
                 ],
                 "description": (
                     "Which action to perform. `capture` is free (no side "
-                    "effects). All other actions require approval unless "
-                    "auto-approved. Use `set_value` for select/popup elements "
+                    "effects). `launch_app` starts an app by name or command "
+                    "(app='mousepad', app='xfce4-terminal', app='Text "
+                    "Editor') and targets its window — use it instead of "
+                    "starting apps from the terminal. All other actions "
+                    "require approval unless auto-approved. Use `set_value` for select/popup elements "
                     "and sliders — it selects the matching option directly "
                     "without opening the native menu (no focus steal)."
                 ),
@@ -191,6 +195,16 @@ COMPUTER_USE_SCHEMA: Dict[str, Any] = {
             "seconds": {
                 "type": "number",
                 "description": "Seconds to wait. Max 30.",
+            },
+            # ── launch_app ─────────────────────────────────────────
+            "urls": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "Only for action='launch_app': URLs or file paths to "
+                    "open (with `app`, in that app; alone, in the default "
+                    "handler)."
+                ),
             },
             # ── focus_app ──────────────────────────────────────────
             "raise_window": {

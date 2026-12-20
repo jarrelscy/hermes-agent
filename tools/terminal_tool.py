@@ -2395,7 +2395,13 @@ def terminal_tool(
             _wt = peek_entry(task_id) or peek_entry(session_id)
         except Exception:
             _wt = None
+        _webtop_cdp_hint = ""
         if _wt and _wt.get("container"):
+            try:
+                from tools.browser_webtop_pool import cdp_scripting_hint
+                _webtop_cdp_hint = cdp_scripting_hint(command, _wt)
+            except Exception:
+                _webtop_cdp_hint = ""
             _wt_cdp = (f"http://127.0.0.1:{_wt['cdp_port']}"
                        if _wt.get("running") and _wt.get("cdp_port") else "")
             command = (
@@ -2823,6 +2829,8 @@ def terminal_tool(
                     result_dict["approval"] = approval_note
             if exit_note:
                 result_dict["exit_code_meaning"] = exit_note
+            if _webtop_cdp_hint:
+                result_dict["hint"] = _webtop_cdp_hint
             if sudo_auth_failed:
                 result_dict["sudo_auth_failed"] = True
             if sudo_cache_cleared:
