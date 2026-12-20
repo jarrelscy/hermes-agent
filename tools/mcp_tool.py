@@ -5014,6 +5014,25 @@ def _register_server_tools(name: str, server: MCPServerTask, config: dict) -> Li
         _track_mcp_tool_server(tool_name_prefixed, name)
         registered_names.append(tool_name_prefixed)
 
+    # Precise clicks (tools/screen_click.py): look, zoom on the model's point, choose a numbered box, click.
+    if config.get("screen_click") and any(t.name == "cua_run_code" for t in server._tools):
+        from tools import screen_click
+        click_name = mcp_prefixed_tool_name(name, "click")
+        click_schema = screen_click.schema(click_name)
+        registry.register(
+            name=click_name,
+            toolset=toolset_name,
+            schema=click_schema,
+            handler=screen_click.make_click_handler(
+                _make_tool_handler(name, "cua_run_code", server.tool_timeout),
+                canvas=_safe_numeric(config.get("image_canvas"), None, int)),
+            check_fn=_make_check_fn(name),
+            is_async=False,
+            description=click_schema["description"],
+        )
+        _track_mcp_tool_server(click_name, name)
+        registered_names.append(click_name)
+
     # Register MCP Resources & Prompts utility tools, filtered by config and
     # only when the server actually supports the corresponding capability.
     _handler_factories = {

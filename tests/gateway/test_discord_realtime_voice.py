@@ -1248,5 +1248,14 @@ class TestVoiceScreenContext:
 
     def test_no_context_sends_plain_request(self):
         runner, adapter, sent = self._runner(None)
+        runner._voice_screen_server = lambda: None
         asyncio.run(runner.run_voice_realtime_task(adapter, 5, "type hi", "t1", lambda *a: None, lambda a: None, speaker_id=42))
         assert sent[0] == ("type hi", None)
+
+    def test_failed_capture_still_says_which_computer(self):
+        # Without this line a request that arrived while the screen watcher reconnected went to the Linux desktop.
+        runner, adapter, sent = self._runner(None)
+        runner._voice_screen_server = lambda: "windows_pc"
+        asyncio.run(runner.run_voice_realtime_task(adapter, 5, "open explorer", "t1", lambda *a: None, lambda a: None, speaker_id=42))
+        text, media = sent[0]
+        assert text.startswith("open explorer") and "windows_pc" in text and "Windows PC" in text and media is None

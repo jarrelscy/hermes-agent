@@ -13404,6 +13404,15 @@ if (fg && !fg.isMinimized) {
         except Exception:
             logger.debug("voice prep failed", exc_info=True)
 
+    def _voice_screen_server(self):
+        """The MCP server named by ``voice.realtime.screen_context``, or None."""
+        try:
+            from hermes_cli.config import read_raw_config
+            rt = (((read_raw_config() or {}).get("voice") or {}).get("realtime") or {})
+            return str(rt.get("screen_context") or "").strip() or None
+        except Exception:
+            return None
+
     async def _voice_screen_context(self):
         """(text, image path) describing the user's screen for a voice request, or None.
 
@@ -13437,7 +13446,8 @@ if (fg && !fg.isMinimized) {
             text = (f"[Screen when you spoke] Foreground window: {fg.get('app')} — \"{fg.get('title')}\" "
                     f"(windowId {fg.get('windowId')}, available as FG.win / FG.app). The attached image is that window "
                     f"padded to a square, {time.time() - snap['at']:.1f}s old; point at things in it with 0-1000 coordinates "
-                    f"and act with H.do(FG.win, [['tap', x, y], ...]).")
+                    f"and act with the {server} click tool for single clicks (it zooms to the exact element) or "
+                    f"H.do(FG.win, [...]) for typing, keys and batches.")
             wins = (watcher.info or {}).get("windows") or snap.get("windows") or []
             if wins:
                 text += "\n[Open windows] " + "; ".join(wins)
@@ -13469,7 +13479,7 @@ if (fg && !fg.isMinimized) {
             text = (f"[Screen when you spoke] Foreground window: {fg.get('app')} — \"{fg.get('title')}\" "
                     f"(windowId {fg.get('windowId')}, already available as FG.win / FG.app). The attached image is that "
                     f"window padded to a square; point at things in it with 0-1000 coordinates and act with "
-                    f"H.tap(FG.win, x, y).")
+                    f"the {server} click tool for single clicks or H.do(FG.win, [...]) for typing, keys and batches.")
         if info.get("windows"):
             text += ("\n" if text else "") + "[Open windows] " + "; ".join(info["windows"])
         for part in parts:
@@ -13564,6 +13574,13 @@ if (fg && !fg.isMinimized) {
             instruction = f"{instruction}\n\n{ctx_text}" if ctx_text else instruction
             media = [(ctx_image, "image/png")] if ctx_image else None
             logger.info("Voice request %s: screen context attached in %.2fs", task_id, time.time() - sent_at)
+        else:
+            server = self._voice_screen_server()
+            if server:
+                # Still say which computer the user means; without it requests went to the Linux desktop tools.
+                instruction = (f"{instruction}\n\n[Screen] The user's screen is their Windows PC; act on it with the "
+                               f"{server} tools (look first). It could not be captured just now.")
+                logger.info("Voice request %s: no screen context; added the %s note", task_id, server)
         done = await (adapter.voice_message_to_thread(source, instruction, media=media) if media
                       else adapter.voice_message_to_thread(source, instruction))
         set_agent(_ThreadStop())
