@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 
 Box = Tuple[int, int, int, int]                     # x, y, width, height in screen pixels
 CROP_SIDE = 400                                     # screen pixels around the first point
-CROP_OUT = 1300                                     # enlarged size sent to the model (fits its image budget)
+CROP_OUT = 900                                      # enlarged size sent to the model (as accurate as 1300, faster)
 MAX_MARKS = 60
 
 
@@ -175,49 +175,82 @@ def _with_note(raw: Any, note: str) -> Any:
 
 
 def make_click_handler(run: Callable[..., Any], canvas: Optional[int],
-                       chooser: Optional[Callable[[Any, str, int], Optional[int]]] = None) -> Callable[..., Any]:
-    """Tool handler: look at the window, refine the point for the target, click it, look again.
+                       chooser: Optional[Callable[[Any, str, int], Optional[int]]] = None,
+                       screen_source: Optional[Callable[[], Optional[Dict[str, Any]]]] = None) -> Callable[..., Any]:
+    """Tool handler: refine the point for the target on a screenshot, click it, look again.
 
-    ``run(args)`` runs a cua_run_code program (the MCP tool handler). ``canvas`` is unused for the
-    mapping because points are 0-1000 of the square screenshot, as in the helpers.
+    ``run(args)`` runs a cua_run_code program (the MCP tool handler). ``screen_source()`` returns the last
+    full screenshot the model was shown (``{path, w, h}``) or None; the point the model gave refers to that
+    image, so reusing it saves a round trip to the PC. The click program first checks that the window still
+    has that size; if not (another window, resized), it does not click and the handler looks again.
+    Points are 0-1000 of the square screenshot, as in the helpers.
     """
     from PIL import Image
+
+    def look(win: str):
+        res = run({"description": "Look before clicking", "timeoutMs": 30000, "code": (
+            f"const w = {win};\n"
+            "const s = globalThis.H ? await H.look(w) : await w.getScreenshot();\n"
+            "inspect(JSON.stringify({ w: s.width, h: s.height }));\ninspect(s);")})
+        text, err = _result_text(res)
+        if err:
+            return None, f"Could not look at the window: {err}"
+        dims = re.search(r'\{"w":\s*(\d+),\s*"h":\s*(\d+)\}', text)
+        media = re.search(r"MEDIA:(\S+)", text)
+        if not dims or not media:
+            return None, "Could not look at the window (no screenshot)."
+        return {"path": media.group(1), "w": int(dims.group(1)), "h": int(dims.group(2))}, None
 
     def handler(args: Dict[str, Any], **_kw) -> Any:
         target = str(args.get("target") or "").strip() or "the target"
         win = str(args.get("window") or "FG.win")
         action = str(args.get("action") or "click")
-        t0 = time.monotonic()
-        look = run({"description": "Look before clicking", "timeoutMs": 30000, "code": (
-            f"const w = {win};\n"
-            "const s = globalThis.H ? await H.look(w) : await w.getScreenshot();\n"
-            "inspect(JSON.stringify({ w: s.width, h: s.height }));\ninspect(s);")})
-        text, err = _result_text(look)
-        if err:
-            return json.dumps({"error": f"Could not look at the window: {err}"})
-        dims = re.search(r'\{"w":\s*(\d+),\s*"h":\s*(\d+)\}', text)
-        media = re.search(r"MEDIA:(\S+)", text)
-        if not dims or not media:
-            return json.dumps({"error": "Could not look at the window (no screenshot)."})
-        w, h = int(dims.group(1)), int(dims.group(2))
-        side = max(w, h)
-        px, py = float(args["x"]) / 1000 * side, float(args["y"]) / 1000 * side
-        image = Image.open(media.group(1)).convert("RGB")
-        rx, ry, info = refine(image, px, py, target, chooser or model_chooser())
-        rx, ry = int(round(min(max(rx, 0), w - 1))), int(round(min(max(ry, 0), h - 1)))
         button = "right" if action == "right" else "left"
         count = 2 if action == "double" else 1
-        after = run({"description": f"Click {target}"[:80], "timeoutMs": 30000, "code": (
-            f"const w = {win};\n"
-            f"await w.click([{rx}, {ry}], {{ mouseButton: '{button}', clickCount: {count} }});\n"
-            "if (globalThis.H) await H.settle(w, 800); else await new Promise((r) => setTimeout(r, 500));\n"
-            "inspect(globalThis.H ? await H.look(w) : await w.getScreenshot());")})
-        moved = "kept your point" if not info.get("box") else f"box {info['box']} of {info.get('boxes')}"
-        note = (f"Clicked {target} at ({rx}, {ry}) window px ({moved}, {time.monotonic() - t0:.1f}s). "
-                "Check the screenshot below before the next step.")
-        _text, err2 = _result_text(after)
-        if err2:
-            return json.dumps({"error": f"{note} The click failed: {err2}"})
-        return _with_note(after, note)
+        t0 = time.monotonic()
+        snap = None
+        try:
+            snap = screen_source() if screen_source else None
+        except Exception:  # noqa: BLE001
+            snap = None
+        reused = bool(snap)
+        for attempt in range(2):
+            if not snap:
+                snap, err = look(win)
+                if err:
+                    return json.dumps({"error": err})
+            w, h = int(snap["w"]), int(snap["h"])
+            side = max(w, h)
+            px, py = float(args["x"]) / 1000 * side, float(args["y"]) / 1000 * side
+            image = Image.open(snap["path"]).convert("RGB")
+            t_choose = time.monotonic()
+            rx, ry, info = refine(image, px, py, target, chooser or model_chooser())
+            t_click = time.monotonic()
+            rx, ry = int(round(min(max(rx, 0), w - 1))), int(round(min(max(ry, 0), h - 1)))
+            guard = "false"
+            if reused and attempt == 0:      # the reused screenshot must still match the window
+                guard = (f"(() => {{ const b = __wins.find((x) => x.windowId === w.windowId)?.bounds; "
+                         f"return !!b && (Math.abs(b.width - {w}) > 24 || Math.abs(b.height - {h}) > 24); }})()")
+            after = run({"description": f"Click {target}"[:80], "timeoutMs": 30000, "code": (
+                f"const w = {win};\n"
+                + ("const __wins = await cua.listWindows();\n" if guard != "false" else "")
+                + f"if ({guard}) {{\n  inspect('STALE');\n}} else {{\n"
+                f"  await w.click([{rx}, {ry}], {{ mouseButton: '{button}', clickCount: {count} }});\n"
+                "  if (globalThis.H) await H.settle(w, 800); else await new Promise((r) => setTimeout(r, 500));\n"
+                "  inspect(globalThis.H ? await H.look(w) : await w.getScreenshot());\n}")})
+            text, err2 = _result_text(after)
+            if not err2 and guard and text.lstrip().startswith("STALE"):
+                snap, reused = None, False             # the window changed: look and try once more
+                continue
+            logger.info("screen_click %r: %s screenshot, look+prep %.2fs, choose %.2fs, click+look %.2fs, box %s",
+                        target[:60], "reused" if reused else "new", t_choose - t0, t_click - t_choose,
+                        time.monotonic() - t_click, info.get("box"))
+            moved = "kept your point" if not info.get("box") else f"box {info['box']} of {info.get('boxes')}"
+            note = (f"Clicked {target} at ({rx}, {ry}) window px ({moved}, {time.monotonic() - t0:.1f}s). "
+                    "Check the screenshot below before the next step.")
+            if err2:
+                return json.dumps({"error": f"{note} The click failed: {err2}"})
+            return _with_note(after, note)
+        return json.dumps({"error": "The window kept changing; look at it and try again."})
 
     return handler

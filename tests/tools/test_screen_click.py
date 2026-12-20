@@ -39,7 +39,7 @@ def test_refine_clicks_the_centre_of_the_chosen_box():
 
     x, y, info = sc.refine(im, 150, 110, "icon B", chooser)
     assert seen["target"] == "icon B" and seen["count"] >= 2
-    assert max(seen["size"]) >= 1000                        # the crop is enlarged
+    assert max(seen["size"]) >= 800                         # the 400 px crop is enlarged
     assert abs(x - 230) < 4 and abs(y - 112) < 4
     assert info["box"] == 2
 
@@ -97,3 +97,37 @@ def test_handler_reports_errors_from_the_look():
     handler = sc.make_click_handler(lambda a, **k: json.dumps({"error": "WINDOW_MINIMIZED"}), canvas=None, chooser=lambda *a: 1)
     out = json.loads(handler({"target": "t", "x": 1, "y": 1}))
     assert "WINDOW_MINIMIZED" in out["error"]
+
+
+def test_handler_reuses_the_last_screenshot_without_looking(tmp_path):
+    shot = tmp_path / "shot.png"; _screen().save(shot)
+    calls = []
+
+    def run(args, **kw):
+        calls.append(args["code"])
+        return json.dumps({"result": "clicked\nMEDIA:" + str(shot)})
+
+    handler = sc.make_click_handler(run, canvas=None, chooser=lambda *a: 2,
+                                    screen_source=lambda: {"path": str(shot), "w": 800, "h": 600, "at": 0})
+    out = json.loads(handler({"target": "icon B", "x": 187.5, "y": 137.5}))
+    assert len(calls) == 1                                   # no separate look
+    assert "listWindows" in calls[0] and "click([230, 11" in calls[0]
+    assert "icon B" in out["result"]
+
+
+def test_handler_looks_again_when_the_window_no_longer_matches(tmp_path):
+    shot = tmp_path / "shot.png"; _screen().save(shot)
+    calls = []
+
+    def run(args, **kw):
+        calls.append(args["code"])
+        if len(calls) == 1:
+            return json.dumps({"result": "STALE 1200x900"})
+        if len(calls) == 2:
+            return json.dumps({"result": '{"w":800,"h":600}\nMEDIA:' + str(shot)})
+        return json.dumps({"result": "clicked\nMEDIA:" + str(shot)})
+
+    handler = sc.make_click_handler(run, canvas=None, chooser=lambda *a: 2,
+                                    screen_source=lambda: {"path": str(shot), "w": 800, "h": 600, "at": 0})
+    json.loads(handler({"target": "icon B", "x": 187.5, "y": 137.5}))
+    assert len(calls) == 3 and "getScreenshot" in calls[1] and "click([" in calls[2]

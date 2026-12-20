@@ -770,7 +770,23 @@ def _fit_image_for_model(b64: str, mime: str, canvas: Optional[int], crop: Optio
         return b64, mime
 
 
-def _mcp_content_to_result(blocks, structured, image_canvas: Optional[int] = None) -> Any:
+_last_screens: Dict[str, Dict[str, Any]] = {}
+
+
+def remember_screen(server_name: str, path: str, width: int, height: int, at: Optional[float] = None) -> None:
+    """Record the last full screenshot (not a zoom) a server showed the model, for tools/screen_click.py."""
+    _last_screens[server_name] = {"path": path, "w": int(width), "h": int(height), "at": time.time() if at is None else at}
+
+
+def last_screen(server_name: str, max_age_s: float = 20.0) -> Optional[Dict[str, Any]]:
+    s = _last_screens.get(server_name)
+    if not s or time.time() - s["at"] > max_age_s or not os.path.exists(s["path"]):
+        return None
+    return s
+
+
+def _mcp_content_to_result(blocks, structured, image_canvas: Optional[int] = None,
+                           server_name: Optional[str] = None) -> Any:
     """Turn MCP CallToolResult content into a Hermes tool result.
 
     Returns a JSON string, or a ``_multimodal`` envelope when the result
@@ -793,6 +809,13 @@ def _mcp_content_to_result(blocks, structured, image_canvas: Optional[int] = Non
         image_tag = _cache_mcp_image_block(block)
         if image_tag:
             parts.append(image_tag)
+            if server_name and crop is None:
+                try:
+                    from PIL import Image as _Image
+                    with _Image.open(image_tag[len("MEDIA:"):]) as _im:
+                        remember_screen(server_name, image_tag[len("MEDIA:"):], *_im.size)
+                except Exception:  # noqa: BLE001 - only an optimisation
+                    pass
             mime = str(getattr(block, "mimeType", "") or "").split(";", 1)[0].strip().lower()
             data, mime = _fit_image_for_model(block.data, mime, image_canvas, crop)
             crop = None
@@ -4183,6 +4206,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
             return _mcp_content_to_result(
                 result.content or [], getattr(result, "structuredContent", None),
                 image_canvas=_safe_numeric((getattr(server, "_config", None) or {}).get("image_canvas"), None, int),
+                server_name=server_name,
             )
 
         def _call_once():
@@ -5025,7 +5049,8 @@ def _register_server_tools(name: str, server: MCPServerTask, config: dict) -> Li
             schema=click_schema,
             handler=screen_click.make_click_handler(
                 _make_tool_handler(name, "cua_run_code", server.tool_timeout),
-                canvas=_safe_numeric(config.get("image_canvas"), None, int)),
+                canvas=_safe_numeric(config.get("image_canvas"), None, int),
+                screen_source=lambda _n=name: last_screen(_n)),
             check_fn=_make_check_fn(name),
             is_async=False,
             description=click_schema["description"],

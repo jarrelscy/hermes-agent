@@ -13442,6 +13442,15 @@ if (fg && !fg.isMinimized) {
             with open(image_path, "wb") as fh:
                 fh.write(_b64.b64decode(snap["image_b64"]))
             fg = snap.get("fg") or {}
+            if snap.get("raw_path"):              # the full-size image, for a click tool that reuses it
+                try:
+                    import shutil
+                    from tools.mcp_tool import remember_screen
+                    raw_copy = str(d / f"voice_screen_{int(time.time() * 1000)}.raw.img")
+                    shutil.copyfile(snap["raw_path"], raw_copy)
+                    remember_screen(server, raw_copy, snap["w"], snap["h"])
+                except Exception:
+                    logger.debug("voice screen context: raw copy failed", exc_info=True)
             self._voice_prep_agent_connection(server, fg)
             text = (f"[Screen when you spoke] Foreground window: {fg.get('app')} — \"{fg.get('title')}\" "
                     f"(windowId {fg.get('windowId')}, available as FG.win / FG.app). The attached image is that window "

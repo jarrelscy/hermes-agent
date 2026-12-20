@@ -90,6 +90,24 @@ class ScreenWatcher:
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 60.0)
 
+    @staticmethod
+    def _save_raw(image) -> tuple:
+        """Keep the full-size screenshot on disk (one file, overwritten) for clicks that reuse it."""
+        import base64
+        import io
+        from PIL import Image
+        from hermes_constants import get_hermes_home
+        import os
+        raw = base64.b64decode(image.data)
+        with Image.open(io.BytesIO(raw)) as im:
+            w, h = im.size
+        d = get_hermes_home() / "cache" / "images"
+        d.mkdir(parents=True, exist_ok=True)
+        path, tmp = d / "watch_latest.img", d / "watch_latest.img.tmp"
+        tmp.write_bytes(raw)
+        os.replace(tmp, path)                       # atomic: a reader never sees half a file
+        return str(path), w, h
+
     async def _once(self, session) -> None:
         code = WATCH_JS.replace("WAIT_MS", str(int(self.wait_ms))).replace("FORCE", "true" if self._force else "false")
         self._force = False
@@ -112,6 +130,7 @@ class ScreenWatcher:
             from tools.mcp_tool import _fit_image_for_model
             mime = str(getattr(image, "mimeType", "") or "image/png")
             data, mime = await asyncio.to_thread(_fit_image_for_model, image.data, mime, self.canvas)
+            raw_path, w, h = await asyncio.to_thread(self._save_raw, image)
             self.latest = {"fg": info.get("fg"), "windows": info.get("windows") or [], "image_b64": data, "mime": mime,
-                           "at": time.time()}
+                           "at": time.time(), "raw_path": raw_path, "w": w, "h": h}
             self.stats["shots"] += 1
