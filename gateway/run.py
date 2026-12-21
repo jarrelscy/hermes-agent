@@ -13562,7 +13562,8 @@ if (fg && !fg.isMinimized) {
         "the actual audio recording of what they said (speech embeddings): answer from what is said in it. "
         "Your reply is spoken aloud to them: one or two short sentences, no markdown, lists or links; say the "
         "outcome plainly. Any text you write between tool calls is spoken too, so keep it to a few words or "
-        "write none."
+        "write none. The user is at their Windows PC while they talk: 'Chrome', 'my computer', and their files, apps "
+        "and websites mean that PC (its windows_pc tools), not this server's browser or desktop, unless they say otherwise."
     )
 
     def _voice_one_agent_message(self, span: str, screen_text: str = "") -> str:
