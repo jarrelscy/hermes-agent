@@ -451,3 +451,32 @@ def test_voice_header_asks_for_a_short_answer_to_mid_task_speech():
     import gateway.run as gr
     h = gr.GatewayRunner.VOICE_ONE_AGENT_HEADER.lower()
     assert "while you are working" in h
+
+
+def test_a_say_taken_by_another_response_is_retried():
+    """Recording mode spoke right after answering user_turn; fish_duplex's own (empty) follow-up response was taken
+    as the say's response, the real request was ignored, and nothing was heard. A response that ends with no speech
+    while a say is unconfirmed puts the say back."""
+    async def main():
+        session, _, _ = one_agent_session(None)
+        item = {"id": "abc", "text": "Recording. Line A1.", "final": True, "at": time.monotonic(), "tries": 0}
+        session._say_verify = {"item": item, "heard": False}
+        await session._on_event({"type": "response.created", "response": {"id": "r1"}})
+        await session._on_event({"type": "response.done", "response": {"id": "r1", "status": "completed", "output": []}})
+        return session
+    session = run(main())
+    assert session._say_queue and session._say_queue[0]["text"] == "Recording. Line A1."
+    assert session._say_verify is None
+
+
+def test_a_say_that_was_heard_is_not_retried():
+    async def main():
+        session, _, _ = one_agent_session(None)
+        item = {"id": "abc", "text": "Done.", "final": True, "at": time.monotonic(), "tries": 0}
+        session._say_verify = {"item": item, "heard": False}
+        await session._on_event({"type": "response.created", "response": {"id": "r2"}})
+        await session._on_event({"type": "response.output_audio_transcript.done", "transcript": "Done."})
+        await session._on_event({"type": "response.done", "response": {"id": "r2", "status": "completed", "output": []}})
+        return session
+    session = run(main())
+    assert not session._say_queue

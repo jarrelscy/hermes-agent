@@ -13389,7 +13389,13 @@ if (fg && !fg.isMinimized) {
             if not srv.get("command") or rt.get("screen_watch") is False:
                 return None
             from gateway.screen_watcher import ScreenWatcher
-            w = ScreenWatcher(srv["command"], srv.get("args") or [], srv.get("image_canvas"))
+            try:
+                from hermes_cli.config import read_raw_config
+                _rt = (((read_raw_config() or {}).get("voice") or {}).get("realtime") or {})
+                _wait = int(_rt.get("screen_watch_wait_ms") or 6000)    # longer waits: fewer capture starts
+            except Exception:
+                _wait = 6000
+            w = ScreenWatcher(srv["command"], srv.get("args") or [], srv.get("image_canvas"), wait_ms=_wait)
             w.start()
             self._screen_watcher = w
             return w

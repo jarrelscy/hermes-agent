@@ -886,6 +886,7 @@ class RealtimeVoiceSession:
         self.on_user_turn, self.on_stop_request = on_user_turn, on_stop_request
         self._say_queue: List[Dict[str, Any]] = []    # one_agent: Hermes' words waiting to be spoken
         self._say_created = asyncio.Event()
+        self._say_verify: Optional[Dict[str, Any]] = None   # the last say until speech for it is confirmed
         self.user_turns = 0
         self._say_sent_at = 0.0
         self._turns_on_connection = 0
@@ -1263,6 +1264,16 @@ class RealtimeVoiceSession:
             response = event.get("response") or {}
             if response.get("id") == self.on_air or self.on_air is None:
                 self.on_air = None
+            verify = self._say_verify
+            if verify is not None and response.get("status") == "completed":
+                self._say_verify = None
+                item = verify["item"]
+                # A response ended with no speech while this say was unconfirmed: it was fish_duplex's own follow-up
+                # (e.g. after a user_turn result), and the say's request was ignored. Put the say back.
+                if not verify["heard"] and item.get("tries", 0) < 3:
+                    item["tries"] = item.get("tries", 0) + 1
+                    self._say_queue.insert(0, item)
+                    logger.info("[%s] one-agent say not heard; retrying: %s", self.name, item["text"][:80])
             if response.get("status") in ("cancelled", "failed"):
                 if len(self._dead_responses) > 200:
                     self._dead_responses.clear()
@@ -1281,6 +1292,8 @@ class RealtimeVoiceSession:
         elif kind == "response.output_audio_transcript.done" or kind == "response.audio_transcript.done":
             text = (event.get("transcript") or "").strip()
             if text:
+                if self._say_verify is not None:
+                    self._say_verify["heard"] = True
                 logger.info("[%s] Hermes said: %s", self.name, text[:200])
                 if self.cfg.mirror_transcripts and self.notify_text is not None:
                     await self._notify(f"**[Voice] Hermes:** {text}")
@@ -1550,6 +1563,7 @@ class RealtimeVoiceSession:
                 self._say_queue.pop(0)
             self.said.append((time.time(), item["text"]))
             del self.said[:-50]
+            self._say_verify = {"item": item, "heard": False}
             logger.info("[%s] one-agent say: %s", self.name, item["text"][:200])
             end = time.monotonic() + 30 + len(item["text"]) * 0.12
             while self.on_air is not None and time.monotonic() < end:
