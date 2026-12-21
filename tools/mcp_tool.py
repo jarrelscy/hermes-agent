@@ -4135,9 +4135,9 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
         denied = _denied_code(getattr(server, "_config", None), args)
         if denied:
             logger.warning("MCP server '%s': refused %s call matching deny_code %r", server_name, tool_name, denied)
-            return json.dumps({"error": "Refused: this program reads files, starts processes or touches app data on "
-                                        "the user's PC, which is not allowed. Work on screen only (look, tap, type, keys). "
-                                        "If the on-screen way fails, stop and tell the user what failed."}, ensure_ascii=False)
+            return json.dumps({"error": f"Refused by mcp_servers.{server_name}.tools.deny_code (matched {denied!r}): "
+                                        "this kind of access is not allowed on the user's PC. Do it another way, or tell "
+                                        "the user what is blocked."}, ensure_ascii=False)
 
         if not server.session:
             # No live session. A reconnect may already be completing (the

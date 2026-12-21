@@ -11,7 +11,7 @@ import json
 from typing import Any, Dict, List, Optional
 
 DEFAULTS = {"escalate_to": "low", "after_steps": 6, "on_error": True}
-_ERROR_MARKERS = ("Refused: this program", "code run failed", "returned error")
+_ERROR_MARKERS = ("Refused by mcp_servers", "Refused: this program", "code run failed", "returned error")
 
 
 def settings_for_platform(agent_cfg: Dict[str, Any], platform: Optional[str]) -> Optional[Dict[str, Any]]:

@@ -1259,3 +1259,12 @@ class TestVoiceScreenContext:
         asyncio.run(runner.run_voice_realtime_task(adapter, 5, "open explorer", "t1", lambda *a: None, lambda a: None, speaker_id=42))
         text, media = sent[0]
         assert text.startswith("open explorer") and "windows_pc" in text and "Windows PC" in text and media is None
+
+
+def test_voice_instructions_ask_for_the_users_own_words():
+    """The voice model paraphrased requests and added details from earlier ones ("Lyell McEwin" for "The Alfred")."""
+    from plugins.platforms.discord.realtime_voice import DEFAULT_INSTRUCTIONS, TOOLS
+    text = DEFAULT_INSTRUCTIONS.lower()
+    assert "own words" in text and "exactly" in text and "earlier" in text
+    desc = next(t for t in TOOLS if t["name"] == "do_in_thread")["parameters"]["properties"]["instruction"]["description"].lower()
+    assert "own words" in desc

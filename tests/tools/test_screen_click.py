@@ -71,8 +71,8 @@ def test_handler_looks_refines_then_clicks(tmp_path):
         return json.dumps({"result": "clicked\nMEDIA:" + str(shot)})
 
     handler = sc.make_click_handler(run, canvas=None, chooser=lambda *a: 2)
-    # 0-1000 of the square image: (150, 110) px of an 800 px square -> 187.5, 137.5
-    out = json.loads(handler({"target": "icon B", "x": 187.5, "y": 137.5}))
+    # points are pixels of the screenshot
+    out = json.loads(handler({"target": "icon B", "x": 150, "y": 110}))
     assert "getScreenshot" in calls[0] or "H.look" in calls[0]
     assert "click([230, 112]" in calls[1].replace(".5", "") or "click([230, 113]" in calls[1]
     assert "icon B" in out["result"]
@@ -109,7 +109,7 @@ def test_handler_reuses_the_last_screenshot_without_looking(tmp_path):
 
     handler = sc.make_click_handler(run, canvas=None, chooser=lambda *a: 2,
                                     screen_source=lambda: {"path": str(shot), "w": 800, "h": 600, "at": 0})
-    out = json.loads(handler({"target": "icon B", "x": 187.5, "y": 137.5}))
+    out = json.loads(handler({"target": "icon B", "x": 150, "y": 110}))
     assert len(calls) == 1                                   # no separate look
     assert "listWindows" in calls[0] and "click([230, 11" in calls[0]
     assert "icon B" in out["result"]
@@ -129,5 +129,5 @@ def test_handler_looks_again_when_the_window_no_longer_matches(tmp_path):
 
     handler = sc.make_click_handler(run, canvas=None, chooser=lambda *a: 2,
                                     screen_source=lambda: {"path": str(shot), "w": 800, "h": 600, "at": 0})
-    json.loads(handler({"target": "icon B", "x": 187.5, "y": 137.5}))
+    json.loads(handler({"target": "icon B", "x": 150, "y": 110}))
     assert len(calls) == 3 and "getScreenshot" in calls[1] and "click([" in calls[2]

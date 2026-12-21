@@ -13467,7 +13467,7 @@ if (fg && !fg.isMinimized) {
             self._voice_prep_agent_connection(server, fg)
             text = (f"[Screen when you spoke] Foreground window: {fg.get('app')} — \"{fg.get('title')}\" "
                     f"(windowId {fg.get('windowId')}, available as FG.win / FG.app). The attached image is that window "
-                    f"padded to a square, {time.time() - snap['at']:.1f}s old; point at things in it with 0-1000 coordinates "
+                    f"({time.time() - snap['at']:.1f}s old); point at things in it with pixel coordinates of that image "
                     f"and act with the {server} click tool for single clicks (it zooms to the exact element) or "
                     f"H.do(FG.win, [...]) for typing, keys and batches.")
             wins = (watcher.info or {}).get("windows") or snap.get("windows") or []
@@ -13500,7 +13500,7 @@ if (fg && !fg.isMinimized) {
         if fg:
             text = (f"[Screen when you spoke] Foreground window: {fg.get('app')} — \"{fg.get('title')}\" "
                     f"(windowId {fg.get('windowId')}, already available as FG.win / FG.app). The attached image is that "
-                    f"window padded to a square; point at things in it with 0-1000 coordinates and act with "
+                    f"window; point at things in it with pixel coordinates of that image and act with "
                     f"the {server} click tool for single clicks or H.do(FG.win, [...]) for typing, keys and batches.")
         if info.get("windows"):
             text += ("\n" if text else "") + "[Open windows] " + "; ".join(info["windows"])
@@ -13511,8 +13511,14 @@ if (fg && !fg.isMinimized) {
                 d = get_hermes_home() / "cache" / "images"
                 d.mkdir(parents=True, exist_ok=True)
                 image_path = str(d / f"voice_screen_{int(time.time() * 1000)}.png")
+                raw = _b64.b64decode(url.split(",", 1)[1])
+                if not url.startswith("data:image/png"):          # full-size WebP from the PC: attach as PNG
+                    import io as _io
+                    from PIL import Image as _Image
+                    with _Image.open(_io.BytesIO(raw)) as _im:
+                        _out = _io.BytesIO(); _im.convert("RGB").save(_out, "PNG"); raw = _out.getvalue()
                 with open(image_path, "wb") as fh:
-                    fh.write(_b64.b64decode(url.split(",", 1)[1]))
+                    fh.write(raw)
                 break
         return (text, image_path) if (text or image_path) else None
 

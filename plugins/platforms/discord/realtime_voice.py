@@ -93,7 +93,10 @@ DEFAULT_INSTRUCTIONS = (
     "You do your work in the Discord text thread linked to this call. There you have all your tools "
     "(computer, browser, terminal, other machines, coding sessions, smart home, web search, subagents) "
     "and the thread's history. To do anything that needs a tool or information you do not have, call "
-    "do_in_thread with a complete, self-contained message, written as the user would type it in the thread. "
+    "do_in_thread with the user's request in their own words, as close to exactly what they said as you can: keep "
+    "every name, number, place and site exactly as spoken. Do not add details from earlier requests or your own "
+    "guesses; add context from earlier in the call only when the user refers to it (for example 'do that again'), "
+    "and then say which earlier request you mean. "
     "When the request is clear and there is nothing to confirm, call do_in_thread first, before you say "
     "anything; do not speak first. Ask a question first only when something must be confirmed (who or what, "
     "or an action that sends, deletes or pays). do_in_thread returns at once and the work can take minutes; "
@@ -134,7 +137,7 @@ TOOLS: List[Dict[str, Any]] = [
             "properties": {
                 "instruction": {
                     "type": "string",
-                    "description": "The message for the thread, complete and self-contained (the thread does not hear this call).",
+                    "description": "The user's request in their own words, exactly as spoken (the thread does not hear this call).",
                 },
             },
             "required": ["instruction"],

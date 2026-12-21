@@ -91,6 +91,15 @@ class ScreenWatcher:
                 backoff = min(backoff * 2, 60.0)
 
     @staticmethod
+    def _to_png(b64: str) -> str:
+        import base64
+        import io
+        from PIL import Image
+        with Image.open(io.BytesIO(base64.b64decode(b64))) as im:
+            out = io.BytesIO(); im.convert("RGB").save(out, "PNG")
+        return base64.b64encode(out.getvalue()).decode()
+
+    @staticmethod
     def _save_raw(image) -> tuple:
         """Keep the full-size screenshot on disk (one file, overwritten) for clicks that reuse it."""
         import base64
@@ -130,6 +139,8 @@ class ScreenWatcher:
             from tools.mcp_tool import _fit_image_for_model
             mime = str(getattr(image, "mimeType", "") or "image/png")
             data, mime = await asyncio.to_thread(_fit_image_for_model, image.data, mime, self.canvas)
+            if mime != "image/png":                 # no canvas: keep the full size, as PNG for the voice attachment
+                data, mime = await asyncio.to_thread(self._to_png, data), "image/png"
             raw_path, w, h = await asyncio.to_thread(self._save_raw, image)
             self.latest = {"fg": info.get("fg"), "windows": info.get("windows") or [], "image_b64": data, "mime": mime,
                            "at": time.time(), "raw_path": raw_path, "w": w, "h": h}

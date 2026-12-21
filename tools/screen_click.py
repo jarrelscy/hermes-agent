@@ -121,8 +121,8 @@ def model_chooser(timeout: float = 20.0) -> Callable[[Any, str, int], Optional[i
 
 SCHEMA_DESCRIPTION = (
     "Click something on the Windows PC precisely. Give a short description of the target as you see it "
-    "(e.g. 'the X that closes the Welcome tab', 'the Bookmarks link') and your best point for it, as 0-1000 of "
-    "the square screenshot you saw, like H.tap. The tool zooms in around your point, picks the exact element and "
+    "(e.g. 'the X that closes the Welcome tab', 'the Bookmarks link') and your best point for it, in pixels of "
+    "the window's screenshot, like H.tap. The tool zooms in around your point, picks the exact element and "
     "clicks it, then returns the window's new screenshot. Use it for every single click; use H.do for typing, keys "
     "and batches."
 )
@@ -133,8 +133,8 @@ def schema(name: str) -> Dict[str, Any]:
         "type": "object",
         "properties": {
             "target": {"type": "string", "description": "What to click, as it looks on screen."},
-            "x": {"type": "number", "description": "0-1000 across the square screenshot."},
-            "y": {"type": "number", "description": "0-1000 down the square screenshot."},
+            "x": {"type": "number", "description": "Pixels from the left of the screenshot."},
+            "y": {"type": "number", "description": "Pixels from the top of the screenshot."},
             "action": {"type": "string", "enum": ["click", "double", "right"], "description": "Default click."},
             "window": {"type": "string", "description": "JavaScript for the window, default FG.win."},
         },
@@ -183,7 +183,7 @@ def make_click_handler(run: Callable[..., Any], canvas: Optional[int],
     full screenshot the model was shown (``{path, w, h}``) or None; the point the model gave refers to that
     image, so reusing it saves a round trip to the PC. The click program first checks that the window still
     has that size; if not (another window, resized), it does not click and the handler looks again.
-    Points are 0-1000 of the square screenshot, as in the helpers.
+    Points are pixels of the screenshot, as in the helpers.
     """
     from PIL import Image
 
@@ -220,8 +220,7 @@ def make_click_handler(run: Callable[..., Any], canvas: Optional[int],
                 if err:
                     return json.dumps({"error": err})
             w, h = int(snap["w"]), int(snap["h"])
-            side = max(w, h)
-            px, py = float(args["x"]) / 1000 * side, float(args["y"]) / 1000 * side
+            px, py = float(args["x"]), float(args["y"])              # pixels of the screenshot
             image = Image.open(snap["path"]).convert("RGB")
             t_choose = time.monotonic()
             rx, ry, info = refine(image, px, py, target, chooser or model_chooser())
