@@ -257,6 +257,21 @@ def _merge_custom_provider_extra_body(agent, custom_providers: List[Dict[str, An
     agent.request_overrides = overrides
 
 
+def _platform_skill_nudge_interval(skills_cfg: dict, platform) -> int:
+    """``skills.creation_nudge_by_platform.<platform>`` if set, else ``creation_nudge_interval`` (default 10)."""
+    try:
+        base = int((skills_cfg or {}).get("creation_nudge_interval", 10))
+    except (TypeError, ValueError):
+        base = 10
+    by = (skills_cfg or {}).get("creation_nudge_by_platform")
+    if platform and isinstance(by, dict) and str(platform) in by:
+        try:
+            return int(by[str(platform)])
+        except (TypeError, ValueError):
+            return base
+    return base
+
+
 def _platform_compression_threshold(compression_cfg: dict, platform) -> float:
     """``compression.threshold``, or ``compression.by_platform.<platform>.threshold`` when set.
 
@@ -1441,11 +1456,19 @@ def init_agent(
     from agent.memory_manager import inject_memory_provider_tools as _inject_memory_provider_tools
     _inject_memory_provider_tools(agent)
 
+    # agent.reasoning_adaptive_by_platform.<platform>: thinking on mid-request once a request struggles
+    try:
+        from agent.adaptive_reasoning import settings_for_platform as _adaptive_for
+        agent._adaptive_reasoning = _adaptive_for(_agent_cfg.get("agent", {}) or {}, getattr(agent, "platform", None))
+    except Exception:
+        agent._adaptive_reasoning = None
+    agent._adaptive_state = {}
+
     # Skills config: nudge interval for skill creation reminders
     agent._skill_nudge_interval = 10
     try:
         skills_config = _agent_cfg.get("skills", {})
-        agent._skill_nudge_interval = int(skills_config.get("creation_nudge_interval", 10))
+        agent._skill_nudge_interval = _platform_skill_nudge_interval(skills_config, getattr(agent, "platform", None))
     except Exception:
         pass
 

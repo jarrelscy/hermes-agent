@@ -1368,6 +1368,19 @@ def _bridge_max_turns_from_config(home: "Path") -> None:
         os.environ["HERMES_MAX_ITERATIONS"] = str(agent_cfg["max_turns"])
 
 
+def _platform_max_iterations(user_config, platform, base: int) -> int:
+    """``agent.max_turns_by_platform.<platform>`` when set and lower than ``base``, else ``base``."""
+    try:
+        by = ((user_config or {}).get("agent") or {}).get("max_turns_by_platform")
+        if platform and isinstance(by, dict) and str(platform) in by:
+            cap = int(by[str(platform)])
+            if cap > 0:
+                return min(base, cap)
+    except (TypeError, ValueError, AttributeError):
+        pass
+    return base
+
+
 def _current_max_iterations() -> int:
     """Return the current per-turn iteration budget after runtime env refresh."""
     _reload_runtime_env_preserving_config_authority()
@@ -13696,7 +13709,7 @@ if (fg && !fg.isMinimized) {
             disabled_toolsets = agent_cfg.get("disabled_toolsets") or None
 
             pr = self._provider_routing
-            max_iterations = _current_max_iterations()
+            max_iterations = _platform_max_iterations(user_config, platform_key, _current_max_iterations())
             reasoning_config = self._resolve_session_reasoning_config(source=source)
             self._reasoning_config = reasoning_config
             self._service_tier = self._load_service_tier()
@@ -18372,6 +18385,11 @@ if (fg && !fg.isMinimized) {
                 combined_ephemeral = (combined_ephemeral + "\n\n" + cfg_channel_prompt).strip()
 
             max_iterations = _current_max_iterations()
+            try:
+                max_iterations = _platform_max_iterations(
+                    _load_gateway_runtime_config(), _platform_config_key(source.platform), max_iterations)
+            except Exception:
+                logger.debug("max_turns_by_platform lookup failed", exc_info=True)
 
             try:
                 model, runtime_kwargs = self._resolve_session_agent_runtime(

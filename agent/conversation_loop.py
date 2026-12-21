@@ -1187,6 +1187,13 @@ def run_conversation(
                 # unless the active provider needs it) so the fallback request
                 # isn't sent with stale, primary-shaped reasoning fields.
                 agent._reapply_reasoning_echo_for_provider(api_messages)
+                if getattr(agent, "_adaptive_reasoning", None):
+                    from agent.adaptive_reasoning import apply_adaptive_reasoning
+                    _was = (getattr(agent, "_adaptive_state", None) or {}).get("escalated")
+                    apply_adaptive_reasoning(agent, api_call_count, api_messages)
+                    if not _was and agent._adaptive_state.get("escalated"):
+                        logger.info("adaptive reasoning: thinking on from call #%d (%s)", api_call_count,
+                                    agent._adaptive_state.get("reason"))
                 api_kwargs = agent._build_api_kwargs(api_messages)
                 if agent._force_ascii_payload:
                     _sanitize_structure_non_ascii(api_kwargs)
