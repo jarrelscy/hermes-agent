@@ -326,6 +326,10 @@ class RealtimeVoiceConfig:
     # start a fresh server session after this many turns, once the call has been quiet for recycle_idle_s
     recycle_after_turns: int = 40
     recycle_idle_s: float = 30.0
+    # one_agent recording mode ("start recording session"; see voice_recording.py): the script and where the
+    # manifest and progress go ("" = the defaults there)
+    recording_script: str = ""
+    recording_dir: str = ""
 
     @property
     def one_agent(self) -> bool:
@@ -403,6 +407,14 @@ class RealtimeVoiceConfig:
                 return value.strip().strip("\"'")
         logger.warning("voice.realtime.api_key_file %s has no %s line", self.api_key_file, self.api_key_env)
         return ""
+
+
+def _recording_module():
+    try:
+        from . import voice_recording
+    except ImportError:  # loaded as a top-level module
+        import voice_recording
+    return voice_recording
 
 
 def realtime_mode_enabled(voice_cfg: Optional[dict]) -> bool:
@@ -921,6 +933,12 @@ class RealtimeVoiceSession:
         self.last_barge_in: Optional[Dict[str, Any]] = None
         self.last_speaker_id = 0                       # the allowed Discord user heard most recently
         self._last_cut: Optional[tuple] = None        # (when, ms it took) of the last playback cut
+        # one_agent recording mode, and how the voice gateway tags the turns it logs ("recording" / "test")
+        self.recorder = None
+        self.test_playback = False                     # the test hook is playing speech into the call
+        self._turn_source_sent = ""
+        self.last_local_turn = 0                       # the last turn answered here instead of by Hermes
+        self.last_turn_args: Dict[str, Any] = {}
 
     # ── lifecycle ──
     async def start(self) -> None:
@@ -1065,6 +1083,9 @@ class RealtimeVoiceSession:
         await self.send("session.update", session=session)
         if one:                                      # no voice model: notes have no reader
             self._note_backlog = []
+            if self.turn_source:                     # a fresh gateway connection starts untagged
+                self._turn_source_sent = ""
+                await self._sync_turn_source()
             return
         # what happened while there was no connection: running tasks, and notes nobody has heard
         running = self.tasks.running
@@ -1395,11 +1416,16 @@ class RealtimeVoiceSession:
             return {"error": "no audio in the turn"}
         self.user_turns += 1
         self._turns_on_connection += 1
+        self.last_turn_args = {k: args.get(k) for k in ("hint", "seconds", "audio_path", "turn")}
+        recorded = await self._recording_turn(args)
+        if recorded is not None:
+            return recorded
         if self.approvals and (choice := approval_choice(hint)):
             result = await self._answer_approval({"choice": choice})
             if result.get("ok") or result.get("closed"):
                 self.say({"once": "Allowed.", "session": "Allowed for this session.", "deny": "Denied."}[choice],
                          final=True)
+                self.last_local_turn = self.user_turns
                 logger.info("[%s] one-agent turn %d: spoken approval answer %s", self.name, self.user_turns, choice)
                 return {"ok": True, "approval": choice}
         if is_stop_request(hint) and self.on_stop_request is not None:
@@ -1411,6 +1437,7 @@ class RealtimeVoiceSession:
             if stopped:
                 self._say_queue = []
                 self.say("Okay, stopped.", final=True)
+                self.last_local_turn = self.user_turns
                 logger.info("[%s] one-agent turn %d: stop", self.name, self.user_turns)
                 return {"ok": True, "stopped": True}
         if self.on_user_turn is None:
@@ -1429,6 +1456,50 @@ class RealtimeVoiceSession:
         self._call_tasks.add(t)
         t.add_done_callback(self._call_tasks.discard)
         return {"ok": True}
+
+    # ── recording mode (one_agent) ──
+    @property
+    def turn_source(self) -> str:
+        """How the voice gateway should tag the turns it logs: "test" (test-hook playback), "recording", or ""."""
+        if self.test_playback:
+            return "test"
+        return "recording" if self.recorder is not None and self.recorder.active else ""
+
+    async def _sync_turn_source(self) -> None:
+        src = self.turn_source
+        if not self.cfg.one_agent or src == self._turn_source_sent:
+            return
+        TURN_SOURCE_EVENT = _recording_module().TURN_SOURCE_EVENT
+        if await self.send(TURN_SOURCE_EVENT, source=src):
+            self._turn_source_sent = src
+
+    async def set_test_playback(self, on: bool) -> None:
+        """The test hook is (not) playing speech into the call: its turns are tagged "test", never the user's."""
+        self.test_playback = bool(on)
+        await self._sync_turn_source()
+
+    async def _recording_turn(self, args: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Recording mode: the turn is saved or is a command, and never goes to Hermes. None: not recording."""
+        if self.recorder is None:
+            mod = _recording_module()
+            if not mod.is_start_command(str(args.get("hint") or "")):
+                return None
+            self.recorder = mod.VoiceRecorder(self.cfg.recording_script, self.cfg.recording_dir)
+        source = "test" if self.test_playback else "user"
+        try:
+            text = self.recorder.handle(args, source=source)
+        except Exception:  # noqa: BLE001 - never lose the call over a file problem
+            logger.warning("[%s] recording mode failed", self.name, exc_info=True)
+            text = "Recording failed. Check the logs."
+        if text is None:
+            return None
+        self.last_local_turn = self.user_turns
+        logger.info("[%s] one-agent turn %d: recording mode (%s): %r", self.name, self.user_turns,
+                    self.recorder.current or "-", text)
+        if text:
+            self.say(text, final=True)
+        await self._sync_turn_source()
+        return {"ok": True, "recording": True}
 
     def say(self, text: str, final: bool = False) -> None:
         """Speak Hermes' words (one_agent). ``final``: a result, kept when the user barges in; progress is dropped."""

@@ -29,6 +29,9 @@ from typing import Any, Dict, Optional
 logger = logging.getLogger(__name__)
 
 TOKEN_FILE = Path(os.path.expanduser("~/.hermes/discord_test_hook.token"))
+# One row per test-hook playback in a one-agent call ({start, end, text, turn, audio_path}): these turns are TTS,
+# not the user's voice. The voice gateway also tags them source "test" in logs/turns/manifest.jsonl.
+TEST_TURNS_LOG = Path(os.path.expanduser("~/.hermes/logs/voice_test_turns.jsonl"))
 FRAME_BYTES = 3840                      # 20 ms of 48 kHz stereo s16le, as Discord decodes it
 TEST_SSRC = 0x7E57
 
@@ -222,13 +225,22 @@ class DiscordTestHook:
         key = runner._session_key_for_source(source) if runner is not None else None
         pcm = await asyncio.to_thread(speech_pcm48, text)
         n0, t0 = session.user_turns, time.time()
-        await self._play(session, pcm)
-        spoken = time.time()
-        while session.user_turns == n0 and time.time() < spoken + 20:
-            await asyncio.sleep(0.05)
+        set_test = getattr(session, "set_test_playback", None)
+        if set_test is not None:                         # tag the turn "test": never mistaken for the user's voice
+            await set_test(True)
+        try:
+            await self._play(session, pcm)
+            spoken = time.time()
+            while session.user_turns == n0 and time.time() < spoken + 20:
+                await asyncio.sleep(0.05)
+        finally:
+            if set_test is not None:
+                await set_test(False)
         turn_at = time.time() if session.user_turns > n0 else None
+        _log_test_turn(t0, text, getattr(session, "last_turn_args", {}) if turn_at else {})
+        local = turn_at is not None and getattr(session, "last_local_turn", 0) == session.user_turns
         seen, start_by = False, time.time() + 20
-        while turn_at and time.time() < spoken + timeout:
+        while turn_at and not local and time.time() < spoken + timeout:
             if key in (getattr(runner, "_running_agents", None) or {}):
                 seen = True
             elif seen or time.time() > start_by:
@@ -240,9 +252,22 @@ class DiscordTestHook:
         await asyncio.sleep(0.5)
         return {"path": "voice-audio", "mode": "one_agent", "speech_s": round(spoken - t0, 1),
                 "speech_end_unix": spoken, "turn_detected_s": round(turn_at - spoken, 2) if turn_at else None,
+                "handled_in_call": local,
                 "elapsed_after_speech_s": round(time.time() - spoken, 1),
                 "said": [{"after_speech_s": round(t - spoken, 2), "text": s} for t, s in session.said if t >= spoken],
                 **self._reply_since(source, spoken)}
+
+
+def _log_test_turn(start: float, text: str, args: Dict[str, Any]) -> None:
+    import json
+    try:
+        TEST_TURNS_LOG.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(TEST_TURNS_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"start": start, "end": time.time(), "text": text, "turn": args.get("turn"),
+                                "audio_path": args.get("audio_path")}) + "\n")
+    except OSError:
+        logger.warning("test hook: cannot write %s", TEST_TURNS_LOG, exc_info=True)
 
 
 async def maybe_start(adapter: Any) -> Optional[DiscordTestHook]:
