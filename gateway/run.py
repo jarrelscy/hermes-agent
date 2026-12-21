@@ -13564,7 +13564,9 @@ if (fg && !fg.isMinimized) {
         "outcome plainly. Any text you write between tool calls is spoken too, so keep it to a few words or "
         "write none. Two computers: the user's Windows PC, where they are sitting (windows_pc tools): 'my computer', "
         "'Chrome', and their own files, apps and accounts mean that PC. The webtop is your own Linux desktop and browser "
-        "(browser and computer_use tools): use it when they say webtop, and for web lookups that do not need their PC."
+        "(browser and computer_use tools): use it when they say webtop, and for web lookups that do not need their PC. "
+        "If a voice message arrives while you are working, first say in a few words how you will handle it (a question: "
+        "answer it; a change: say what you will do differently), then carry on."
     )
 
     def _voice_one_agent_message(self, span: str, screen_text: str = "") -> str:
@@ -13599,7 +13601,11 @@ if (fg && !fg.isMinimized) {
             except Exception:
                 logger.warning("voice screen context failed", exc_info=True)
         if busy:
-            pass
+            # Heard at once: the steered message is only read after the running PC step finishes (up to ~8 s).
+            try:
+                adapter.voice_say(guild_id, "Got it.", final=True)
+            except Exception:
+                logger.debug("voice ack failed", exc_info=True)
         elif screen_ctx:
             screen_text, ctx_image = screen_ctx
             media = [(ctx_image, "image/png")] if ctx_image else None

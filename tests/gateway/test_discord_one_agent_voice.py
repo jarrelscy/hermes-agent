@@ -430,3 +430,24 @@ def test_voice_message_carries_the_local_time():
     runner = gr.GatewayRunner.__new__(gr.GatewayRunner)
     text = runner._voice_one_agent_message("<span>")
     assert "[Time]" in text and "<span>" in text
+
+
+def test_speech_during_work_is_acknowledged_at_once():
+    """Mid-task speech waited for the running PC step (up to ~8 s) before anything was heard."""
+    key = "agent:main:discord:channel:777:42"
+    runner, adapter, sent, _, said = _runner(None, running=(key,))
+    asyncio.run(runner.run_voice_one_agent_turn(adapter, 5, {"span": SPAN, "seconds": 1.2, "speaker_id": 42}))
+    assert said and said[0][0] == 5 and said[0][2] is True          # spoken right away, as a reply
+    assert sent and SPAN in sent[0][1]                              # and still steered into the work
+
+
+def test_idle_turn_has_no_acknowledgement():
+    runner, adapter, sent, _, said = _runner(None)
+    asyncio.run(runner.run_voice_one_agent_turn(adapter, 5, {"span": SPAN, "seconds": 1.2, "speaker_id": 42}))
+    assert not said and sent
+
+
+def test_voice_header_asks_for_a_short_answer_to_mid_task_speech():
+    import gateway.run as gr
+    h = gr.GatewayRunner.VOICE_ONE_AGENT_HEADER.lower()
+    assert "while you are working" in h
