@@ -187,6 +187,8 @@ class DiscordTestHook:
 
     async def voice_audio(self, text: str, timeout: float) -> Dict[str, Any]:
         session = self._session(self._guild_id())
+        if getattr(getattr(session, "cfg", None), "one_agent", False):
+            return await self._voice_audio_one_agent(session, text, timeout)
         pcm = await asyncio.to_thread(speech_pcm48, text)
         uid = allowed_user_id()
         before, t0 = set(session.tasks.tasks), time.time()
@@ -201,6 +203,46 @@ class DiscordTestHook:
         res = await self._wait_tasks(session, before, spoken, timeout, appear_s=20)
         return {"path": "voice-audio", "speech_s": round(spoken - t0, 1), "speech_end_unix": spoken,
                 "elapsed_after_speech_s": round(time.time() - spoken, 1), **res}
+
+
+    async def _play(self, session, pcm: bytes) -> None:
+        uid, start = allowed_user_id(), time.monotonic()
+        for i in range(0, len(pcm), FRAME_BYTES):          # real time, like Discord's decoder
+            session.push_user_audio(TEST_SSRC, uid, pcm[i:i + FRAME_BYTES].ljust(FRAME_BYTES, b"\0"))
+            delay = start + (i // FRAME_BYTES + 1) * 0.02 - time.monotonic()
+            if delay > 0:
+                await asyncio.sleep(delay)
+
+    async def _voice_audio_one_agent(self, session, text: str, timeout: float) -> Dict[str, Any]:
+        """voice.realtime.mode one_agent: the turn goes to Hermes' session as audio; wait for Hermes' run to end
+        and for what it says to be put on the air."""
+        guild_id = self._guild_id()
+        source = self._source(guild_id)
+        runner = getattr(self.adapter, "gateway_runner", None)
+        key = runner._session_key_for_source(source) if runner is not None else None
+        pcm = await asyncio.to_thread(speech_pcm48, text)
+        n0, t0 = session.user_turns, time.time()
+        await self._play(session, pcm)
+        spoken = time.time()
+        while session.user_turns == n0 and time.time() < spoken + 20:
+            await asyncio.sleep(0.05)
+        turn_at = time.time() if session.user_turns > n0 else None
+        seen, start_by = False, time.time() + 20
+        while turn_at and time.time() < spoken + timeout:
+            if key in (getattr(runner, "_running_agents", None) or {}):
+                seen = True
+            elif seen or time.time() > start_by:
+                break
+            await asyncio.sleep(0.2)
+        quiet_by = time.time() + 30                      # the reply is queued for speech as the run ends
+        while time.time() < quiet_by and (session._say_queue or session.on_air is not None):
+            await asyncio.sleep(0.2)
+        await asyncio.sleep(0.5)
+        return {"path": "voice-audio", "mode": "one_agent", "speech_s": round(spoken - t0, 1),
+                "speech_end_unix": spoken, "turn_detected_s": round(turn_at - spoken, 2) if turn_at else None,
+                "elapsed_after_speech_s": round(time.time() - spoken, 1),
+                "said": [{"after_speech_s": round(t - spoken, 2), "text": s} for t, s in session.said if t >= spoken],
+                **self._reply_since(source, spoken)}
 
 
 async def maybe_start(adapter: Any) -> Optional[DiscordTestHook]:

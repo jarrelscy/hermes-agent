@@ -13467,7 +13467,7 @@ if (fg && !fg.isMinimized) {
             self._voice_prep_agent_connection(server, fg)
             text = (f"[Screen when you spoke] Foreground window: {fg.get('app')} — \"{fg.get('title')}\" "
                     f"(windowId {fg.get('windowId')}, available as FG.win / FG.app). The attached image is that window "
-                    f"({time.time() - snap['at']:.1f}s old); point at things in it with pixel coordinates of that image "
+                    f"({time.time() - max(snap['at'], snap.get('checked_at') or 0):.1f}s old); point at things in it with pixel coordinates of that image "
                     f"and act with the {server} click tool for single clicks (it zooms to the exact element) or "
                     f"H.do(FG.win, [...]) for typing, keys and batches.")
             wins = (watcher.info or {}).get("windows") or snap.get("windows") or []
@@ -13522,6 +13522,104 @@ if (fg && !fg.isMinimized) {
                 break
         return (text, image_path) if (text or image_path) else None
 
+    def _voice_thread_source(self, adapter, guild_id: int, speaker_id: int) -> "SessionSource":
+        """The text channel linked to a guild's voice call, as a message source from ``speaker_id``."""
+        text_ch_id = adapter._voice_text_channels.get(guild_id)
+        source_data = getattr(adapter, "_voice_sources", {}).get(guild_id)
+        if source_data:
+            source = SessionSource.from_dict(source_data)
+        else:
+            chat_name = None
+            try:
+                ch = adapter._client.get_channel(int(text_ch_id)) if text_ch_id and adapter._client else None
+                chat_name = getattr(ch, "name", None)
+            except Exception:
+                pass
+            source = SessionSource(
+                platform=Platform.DISCORD,
+                chat_id=str(text_ch_id or guild_id),
+                chat_name=chat_name,
+                user_id="voice",
+                user_name="voice",
+                chat_type="channel",
+            )
+        if speaker_id:
+            source.user_id = str(speaker_id)
+            source.user_name = str(speaker_id)
+            try:
+                guild = adapter._client.get_guild(guild_id) if adapter._client else None
+                member = guild.get_member(int(speaker_id)) if guild else None
+                if member is not None:
+                    source.user_name = member.display_name
+            except Exception:
+                pass
+        return source
+
+    # One-agent voice (voice.realtime.mode: one_agent): the user's turn reaches this session as its AUDIOKEY span
+    # (the audio itself, as input embeddings the model hears), never as a transcript.
+    VOICE_ONE_AGENT_HEADER = (
+        "[Voice message] The user spoke to you in the voice call. The span after \"[Audio from the user]\" is "
+        "the actual audio recording of what they said (speech embeddings): answer from what is said in it. "
+        "Your reply is spoken aloud to them: one or two short sentences, no markdown, lists or links; say the "
+        "outcome plainly. Any text you write between tool calls is spoken too, so keep it to a few words or "
+        "write none."
+    )
+
+    def _voice_one_agent_message(self, span: str, screen_text: str = "") -> str:
+        text = f"{self.VOICE_ONE_AGENT_HEADER}\n[Audio from the user] {span}"
+        return f"{text}\n\n{screen_text}" if screen_text else text
+
+    async def run_voice_one_agent_turn(self, adapter, guild_id: int, turn: dict) -> None:
+        """A finished voice turn (one-agent mode) as the speaker's message in the linked text channel.
+
+        Goes through the normal message path: a busy session gets it steered into the running turn (the
+        user can redirect it), else it starts a turn. Returns once it is handed over; what Hermes says is
+        spoken by the gateway's agent run (``voice_say``)."""
+        t0 = time.time()
+        speaker_id = int(turn.get("speaker_id") or 0)
+        if not speaker_id:
+            adapter.voice_say(guild_id, "Sorry, I couldn't tell who was speaking. Please say that again.", final=True)
+            logger.info("Voice one-agent turn %s: unknown speaker, not run", turn.get("n"))
+            return
+        source = self._voice_thread_source(adapter, guild_id, speaker_id)
+        media, screen_text = None, ""
+        screen_ctx = None
+        # Busy: the turn is steered into the running work as text (no image), so do not wait for a screenshot.
+        busy = self._session_key_for_source(source) in (getattr(self, "_running_agents", None) or {})
+        if not busy:
+            try:
+                screen_ctx = await self._voice_screen_context()
+            except Exception:
+                logger.warning("voice screen context failed", exc_info=True)
+        if busy:
+            pass
+        elif screen_ctx:
+            screen_text, ctx_image = screen_ctx
+            media = [(ctx_image, "image/png")] if ctx_image else None
+        else:
+            server = self._voice_screen_server()
+            if server:
+                screen_text = (f"[Screen] The user's screen is their Windows PC; act on it with the {server} tools "
+                               "(look first). It could not be captured just now.")
+        text = self._voice_one_agent_message(str(turn.get("span") or ""), screen_text or "")
+        secs = turn.get("seconds")
+        display = f"(voice message{f', {secs} s' if secs else ''})"
+        await adapter.voice_message_to_thread(source, text, media=media, display_text=display)
+        logger.info("Voice one-agent turn %s -> thread %s: audio span (%d chars, %s s), screen %s, handed over in %.2fs",
+                    turn.get("n"), source.chat_id, len(str(turn.get("span") or "")), secs,
+                    "attached" if media else ("note" if screen_text else ("skipped (busy: steered)" if busy else "none")),
+                    time.time() - t0)
+
+    async def voice_one_agent_stop(self, adapter, guild_id: int, speaker_id: int) -> bool:
+        """A spoken "stop" (one-agent mode): /stop the linked thread if it is working. False when idle."""
+        source = self._voice_thread_source(adapter, guild_id, speaker_id)
+        key = self._session_key_for_source(source)
+        if key not in (getattr(self, "_running_agents", None) or {}):
+            return False
+        logger.info("Voice one-agent: spoken stop -> /stop in thread %s", source.chat_id)
+        await adapter.voice_stop_thread(source)
+        return True
+
     async def run_voice_realtime_task(
         self,
         adapter,
@@ -13546,39 +13644,11 @@ if (fg && !fg.isMinimized) {
         ``on_progress`` gets the thread's tool calls and text while it works.
         """
 
-        text_ch_id = adapter._voice_text_channels.get(guild_id)
-        source_data = getattr(adapter, "_voice_sources", {}).get(guild_id)
-        if source_data:
-            source = SessionSource.from_dict(source_data)
-        else:
-            chat_name = None
-            try:
-                ch = adapter._client.get_channel(int(text_ch_id)) if text_ch_id and adapter._client else None
-                chat_name = getattr(ch, "name", None)
-            except Exception:
-                pass
-            source = SessionSource(
-                platform=Platform.DISCORD,
-                chat_id=str(text_ch_id or guild_id),
-                chat_name=chat_name,
-                user_id="voice",
-                user_name="voice",
-                chat_type="channel",
-            )
         if not speaker_id:
             # The thread would refuse it as an unauthorized user, silently. Say so instead.
             raise RuntimeError("I couldn't tell who was speaking, so the request was not run. "
                                "Ask the user to say it again.")
-        if speaker_id:
-            source.user_id = str(speaker_id)
-            source.user_name = str(speaker_id)
-            try:
-                guild = adapter._client.get_guild(guild_id) if adapter._client else None
-                member = guild.get_member(int(speaker_id)) if guild else None
-                if member is not None:
-                    source.user_name = member.display_name
-            except Exception:
-                pass
+        source = self._voice_thread_source(adapter, guild_id, speaker_id)
 
         session_key = self._session_key_for_source(source)
         loop = asyncio.get_running_loop()
@@ -17534,6 +17604,24 @@ if (fg && !fg.isMinimized) {
                         _voice_ack_guild[0] = _gid
                         break
         _voice_ack_loop = asyncio.get_running_loop()
+        # One-agent voice (voice.realtime.mode: one_agent): this chat is the voice call's linked channel, so
+        # Hermes' words are spoken there (interim text between tool calls, and the final reply).
+        _voice_say_guild: List[Optional[int]] = [None]
+        if source.platform == Platform.DISCORD:
+            try:
+                _vsg = getattr(self.adapters.get(Platform.DISCORD), "voice_one_agent_guild_for_chat", None)
+                _voice_say_guild[0] = _vsg(source.chat_id) if callable(_vsg) else None
+            except Exception:
+                _voice_say_guild[0] = None
+
+        def _voice_say(text: str, final: bool) -> None:
+            if _voice_say_guild[0] is None or not str(text or "").strip():
+                return
+            _va = self.adapters.get(Platform.DISCORD)
+            try:
+                _voice_ack_loop.call_soon_threadsafe(_va.voice_say, _voice_say_guild[0], text, final)
+            except Exception:
+                logger.debug("voice say scheduling failed", exc_info=True)
 
         def voice_ack_callback(call_id, tool_name, args):
             """tool_start_callback: speak a one-time ack in the voice channel."""
@@ -18517,6 +18605,7 @@ if (fg && !fg.isMinimized) {
                 if not _run_still_current():
                     return
                 _voice_narrate(text, full=True)
+                _voice_say(text, False)
                 display_text = text
                 if _stream_consumer is not None:
                     if already_streamed:
@@ -20087,6 +20176,8 @@ if (fg && !fg.isMinimized) {
 
             # Check if we were interrupted OR have a queued message (/queue).
             result = result_holder[0]
+            if _voice_say_guild[0] is not None and result and not result.get("interrupted") and _run_still_current():
+                _voice_say(str(result.get("final_response") or ""), True)
             adapter = self._adapter_for_source(source)
             
             # Get pending message from adapter.

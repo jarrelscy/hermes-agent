@@ -55,6 +55,7 @@ import collections
 import json
 import logging
 import os
+import re
 import threading
 import time
 import uuid
@@ -195,6 +196,97 @@ TOOLS: List[Dict[str, Any]] = [
 
 
 # ---------------------------------------------------------------------------
+# One-agent mode (``voice.realtime.mode: one_agent``)
+# ---------------------------------------------------------------------------
+# The voice stack keeps turn detection, barge-in and speech, and no voice model runs: its gateway answers the
+# realtime server's model steps itself when the session instructions carry ONE_AGENT_MARKER. Each finished turn
+# arrives as a ``user_turn`` call whose ``span`` is the turn's AUDIOKEY span (the audio itself, as DeepSeek input
+# embeddings); it goes into Hermes' Discord session as the user's message. What Hermes says goes back as a
+# ``[SAY <id>] <text>`` message plus ``response.create``, which the stack speaks once. ``hint`` is the audio
+# adapter's own greedy CTC text: used here only to spot a bare "stop" and spoken approval answers, never sent on.
+
+ONE_AGENT_MARKER = "[one-agent pass-through]"
+ONE_AGENT_INSTRUCTIONS = (
+    f"{ONE_AGENT_MARKER} Hermes one-agent voice: this session only detects turns and speaks Hermes' own words; "
+    "the voice gateway answers every step itself."
+)
+ONE_AGENT_TOOLS: List[Dict[str, Any]] = [
+    {
+        "type": "function",
+        "name": "user_turn",
+        "description": "The caller's finished turn as an audio span (filled in by the voice gateway).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "span": {"type": "string"},
+                "hint": {"type": "string"},
+                "seconds": {"type": "number"},
+            },
+            "required": ["span"],
+        },
+    },
+]
+SAY_MAX_CHARS = 700
+
+_STOP_RE = re.compile(
+    r"^(?:(?:hey|ok|okay|no|please|hermes)\s+)*(?:stop|cancel|abort|halt|never\s?mind)"
+    r"(?:\s+(?:it|that|this|now|please|everything|stop|cancel|working|the task))*$")
+_ALLOW_SESSION_RE = re.compile(r"^(?:yes\s+)?(?:allow|approve)(?:\s+it)?\s+for\s+(?:this|the)\s+session(?:\s+please)?$")
+_ALLOW_ONCE_RE = re.compile(
+    r"^(?:yes|yeah|yep|sure|okay|ok|go ahead|allow|approve|allow it|approve it|allow once|allow it once|"
+    r"yes allow(?: it)?|yes please|yes approve(?: it)?)(?:\s+please)?$")
+_DENY_RE = re.compile(r"^(?:no|nope|deny|deny it|don'?t|do not|don'?t allow(?: it)?|do not allow(?: it)?|no don'?t|"
+                      r"refuse|reject)(?:\s+(?:it|that|please))?$")
+
+
+def _norm_hint(hint: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[^\w' ]+", " ", str(hint or "").lower())).strip()
+
+
+def is_stop_request(hint: str) -> bool:
+    """A turn that is nothing but "stop" / "cancel" (and filler words)."""
+    h = _norm_hint(hint)
+    return bool(h) and bool(_STOP_RE.match(h))
+
+
+def approval_choice(hint: str) -> Optional[str]:
+    """once / session / deny for a turn that is clearly only an answer to a permission question, else None."""
+    h = _norm_hint(hint)
+    if not h:
+        return None
+    if _ALLOW_SESSION_RE.match(h):
+        return "session"
+    if _ALLOW_ONCE_RE.match(h):
+        return "once"
+    if _DENY_RE.match(h):
+        return "deny"
+    return None
+
+
+_MD = [(re.compile(r"```.*?```", re.S), " "), (re.compile(r"`([^`]*)`"), r"\1"),
+       (re.compile(r"!?\[([^\]]*)\]\([^)]*\)"), r"\1"), (re.compile(r"^\s{0,3}#{1,6}\s*", re.M), ""),
+       (re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+.*$", re.M), ""), (re.compile(r"(\*\*|__|\*|~~)"), ""),
+       (re.compile(r"<[^>]+>"), ""), (re.compile(r"https?://\S+"), "")]
+
+
+def speakable(text: str, limit: int = SAY_MAX_CHARS) -> str:
+    """``text`` as it should be said: markdown marks, list lines, code and links dropped; cut at a sentence end
+    before ``limit`` characters (the whole reply is in the text channel)."""
+    s = str(text or "")
+    for pattern, repl in _MD:
+        s = pattern.sub(repl, s)
+    s = re.sub(r"\s+", " ", s).strip()
+    if len(s) <= limit:
+        return s
+    out = ""
+    for sentence in re.split(r"(?<=[.!?])\s+", s):
+        if len(out) + len(sentence) + 1 > limit:
+            break
+        out = f"{out} {sentence}".strip()
+    return out or s[:limit].rsplit(" ", 1)[0]
+
+
+# ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
 
@@ -225,6 +317,25 @@ class RealtimeVoiceConfig:
     output_gain: float = 1.0
     # session turn_detection, e.g. {"type": "semantic_vad", "eagerness": "high"} (ends the turn after ~0.2-0.5 s of silence)
     turn_detection: Optional[Dict[str, Any]] = None
+    # relay: a voice model talks with the user and hands work to the thread (do_in_thread).
+    # one_agent: no voice model; each turn's audio span goes straight into Hermes' session and Hermes' replies
+    # are spoken (see ONE_AGENT_MARKER).
+    mode: str = "relay"
+    say_progress: bool = True           # one_agent: also speak Hermes' short text between tool calls
+    # one_agent: the realtime server keeps every turn's audio in its history and sends all of it on each step;
+    # start a fresh server session after this many turns, once the call has been quiet for recycle_idle_s
+    recycle_after_turns: int = 40
+    recycle_idle_s: float = 30.0
+
+    @property
+    def one_agent(self) -> bool:
+        return self.mode == "one_agent"
+
+    def connect_url(self) -> str:
+        """The WebSocket URL to connect to: one_agent asks the voice gateway for its one-agent server."""
+        if not self.one_agent:
+            return self.url
+        return self.url + ("&" if "?" in self.url else "?") + "mode=one_agent"
 
     @classmethod
     def from_voice_config(cls, voice_cfg: Optional[dict]) -> "RealtimeVoiceConfig":
@@ -259,6 +370,10 @@ class RealtimeVoiceConfig:
                     cfg.instructions = fh.read().strip() or cfg.instructions
             except OSError as exc:
                 logger.warning("voice.realtime.instructions_file %s: %s", path, exc)
+        cfg.mode = str(cfg.mode or "relay").strip().lower().replace("-", "_")
+        if cfg.mode not in ("relay", "one_agent"):
+            logger.warning("voice.realtime.mode %r: unknown, using relay", cfg.mode)
+            cfg.mode = "relay"
         if DISCORD_RATE % cfg.sample_rate:
             logger.warning("voice.realtime.sample_rate %d does not divide 48000; using 24000", cfg.sample_rate)
             cfg.sample_rate = 24000
@@ -750,8 +865,19 @@ class RealtimeVoiceSession:
                  on_activity: Optional[Callable[[], None]] = None,
                  ensure_playback: Optional[Callable[[], Awaitable[Any]]] = None,
                  answer_approval: Optional[Callable[[str, str, int], Awaitable[Dict[str, Any]]]] = None,
+                 on_user_turn: Optional[Callable[[Dict[str, Any]], Awaitable[Any]]] = None,
+                 on_stop_request: Optional[Callable[[], Awaitable[bool]]] = None,
                  name: str = "voice") -> None:
         self.cfg, self.audio_out, self.tasks = config, audio_out, tasks
+        # one_agent: a finished turn ({span, hint, seconds, speaker_id}) for Hermes' session; a bare "stop" (returns
+        # whether there was work to stop)
+        self.on_user_turn, self.on_stop_request = on_user_turn, on_stop_request
+        self._say_queue: List[Dict[str, Any]] = []    # one_agent: Hermes' words waiting to be spoken
+        self._say_created = asyncio.Event()
+        self.user_turns = 0
+        self._say_sent_at = 0.0
+        self._turns_on_connection = 0
+        self.said: List[tuple] = []                    # one_agent: (time.time(), text) of what was put on the air
         self.notify_text, self.allow_user = notify_text, allow_user
         self.on_activity, self.ensure_playback = on_activity, ensure_playback
         self.answer_approval = answer_approval
@@ -852,7 +978,7 @@ class RealtimeVoiceSession:
             if key:
                 headers["Authorization"] = f"Bearer {key}"       # what the gateway relay checks; never logged
             try:
-                async with self._http.ws_connect(self.cfg.url, headers=headers, heartbeat=20,
+                async with self._http.ws_connect(self.cfg.connect_url(), headers=headers, heartbeat=20,
                                                  max_msg_size=2 ** 24, protocols=("realtime",)) as ws:
                     self._ws = ws
                     started = time.monotonic()
@@ -863,7 +989,8 @@ class RealtimeVoiceSession:
                         self._outage_notified = False
                         await self._notify("**[Voice]** Realtime voice server is back.")
                     pump = asyncio.ensure_future(self._pump_audio())
-                    speaker = asyncio.ensure_future(self._speak_when_idle())
+                    speaker = asyncio.ensure_future(self._say_loop() if self.cfg.one_agent
+                                                    else self._speak_when_idle())
                     try:
                         async for msg in ws:
                             if msg.type == aiohttp.WSMsgType.TEXT:
@@ -925,16 +1052,20 @@ class RealtimeVoiceSession:
         output: Dict[str, Any] = {"format": fmt}
         if self.cfg.voice:
             output["voice"] = self.cfg.voice
+        one = self.cfg.one_agent
         session = {
             "type": "realtime",
-            "instructions": f"{self.cfg.instructions}\n{APPROVAL_INSTRUCTIONS}",
+            "instructions": ONE_AGENT_INSTRUCTIONS if one else f"{self.cfg.instructions}\n{APPROVAL_INSTRUCTIONS}",
             "output_modalities": ["audio"],
             "audio": {"input": {"format": fmt, "turn_detection": dict(self.cfg.turn_detection or {"type": "semantic_vad"})},
                       "output": output},
-            "tools": TOOLS,
+            "tools": ONE_AGENT_TOOLS if one else TOOLS,
             "tool_choice": "auto",
         }
         await self.send("session.update", session=session)
+        if one:                                      # no voice model: notes have no reader
+            self._note_backlog = []
+            return
         # what happened while there was no connection: running tasks, and notes nobody has heard
         running = self.tasks.running
         backlog, self._note_backlog = self._note_backlog, []
@@ -1078,6 +1209,10 @@ class RealtimeVoiceSession:
             if event.get("item_id") != self._audio_item:
                 self._audio_item, self._audio_item_samples = event.get("item_id"), 0
             self._audio_item_samples += len(pcm48)
+            if self._say_sent_at:
+                logger.info("[%s] one-agent say: first audio %d ms after it was sent", self.name,
+                            int((time.monotonic() - self._say_sent_at) * 1000))
+                self._say_sent_at = 0.0
             turn = self._turn
             if turn is not None and "stopped" in turn and "first_delta" not in turn:
                 turn["first_delta"] = time.monotonic()
@@ -1096,6 +1231,7 @@ class RealtimeVoiceSession:
         elif kind == "response.created":
             rid = (event.get("response") or {}).get("id")
             self.on_air = rid
+            self._say_created.set()
             self.user_speaking = False                   # a new response: the user's turn is over
             # the model has seen a note if this response was asked for after it, or its turn began after it
             if self._speak_pending and (self._own_response_requested
@@ -1143,6 +1279,8 @@ class RealtimeVoiceSession:
         self.user_speaking = True
         self.user_turn_started_at = now
         cut = await self._cut_playback()
+        if self._say_queue:                          # what Hermes said on the way is stale now; results are kept
+            self._say_queue = [i for i in self._say_queue if i["final"]]
         if cut is None and self._last_cut and now - self._last_cut[0] < 1.0:
             cut = self._last_cut[1]                    # already cut when the reply's response.done came in
         if self.on_air is not None:
@@ -1200,6 +1338,8 @@ class RealtimeVoiceSession:
         await self.send("response.create")
 
     async def call_tool(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        if name == "user_turn" and self.cfg.one_agent:
+            return await self._user_turn(args)
         if name in ("do_in_thread", "ask_hermes", "computer_task"):  # older names too
             task = self.tasks.start(str(args.get("instruction") or args.get("message") or ""))
             if task.status == "queued":
@@ -1246,9 +1386,111 @@ class RealtimeVoiceSession:
             self.approvals.pop(aid, None)
         return result
 
+    # ── one-agent mode ──
+    async def _user_turn(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        """A finished turn from the voice gateway: hand its span to Hermes (at once; the work runs on)."""
+        span = str(args.get("span") or "")
+        hint = str(args.get("hint") or "")
+        if not span:
+            return {"error": "no audio in the turn"}
+        self.user_turns += 1
+        self._turns_on_connection += 1
+        if self.approvals and (choice := approval_choice(hint)):
+            result = await self._answer_approval({"choice": choice})
+            if result.get("ok") or result.get("closed"):
+                self.say({"once": "Allowed.", "session": "Allowed for this session.", "deny": "Denied."}[choice],
+                         final=True)
+                logger.info("[%s] one-agent turn %d: spoken approval answer %s", self.name, self.user_turns, choice)
+                return {"ok": True, "approval": choice}
+        if is_stop_request(hint) and self.on_stop_request is not None:
+            stopped = False
+            try:
+                stopped = bool(await self.on_stop_request())
+            except Exception:  # noqa: BLE001
+                logger.warning("[%s] stop request failed", self.name, exc_info=True)
+            if stopped:
+                self._say_queue = []
+                self.say("Okay, stopped.", final=True)
+                logger.info("[%s] one-agent turn %d: stop", self.name, self.user_turns)
+                return {"ok": True, "stopped": True}
+        if self.on_user_turn is None:
+            return {"error": "Hermes is not available"}
+        turn = {"span": span, "hint": hint, "seconds": args.get("seconds"), "speaker_id": int(self.last_speaker_id or 0),
+                "n": self.user_turns}
+        logger.info("[%s] one-agent turn %d: %s s of audio -> Hermes (span %d chars)", self.name, self.user_turns,
+                    args.get("seconds"), len(span))
+
+        async def hand_over() -> None:
+            try:
+                await self.on_user_turn(turn)
+            except Exception:  # noqa: BLE001
+                logger.warning("[%s] one-agent turn %d failed", self.name, turn["n"], exc_info=True)
+        t = asyncio.ensure_future(hand_over())
+        self._call_tasks.add(t)
+        t.add_done_callback(self._call_tasks.discard)
+        return {"ok": True}
+
+    def say(self, text: str, final: bool = False) -> None:
+        """Speak Hermes' words (one_agent). ``final``: a result, kept when the user barges in; progress is dropped."""
+        text = speakable(text)
+        if not text:
+            return
+        self._say_queue.append({"id": uuid.uuid4().hex[:12], "text": text, "final": bool(final),
+                                "at": time.monotonic()})
+        del self._say_queue[:-8]
+
+    def _should_recycle(self) -> bool:
+        n = self.cfg.recycle_after_turns
+        if not n or self._turns_on_connection < n or not self._can_say() or self._call_tasks:
+            return False
+        quiet = time.monotonic() - max(self.user_turn_started_at, self.inbound.last_arrival, self._say_sent_at)
+        return quiet >= self.cfg.recycle_idle_s
+
+    def _can_say(self) -> bool:
+        return (self.on_air is None and not self.user_speaking and self.audio_out.buffered_ms < 60
+                and time.monotonic() - self.user_turn_started_at > 0.5)
+
+    async def _say_loop(self) -> None:
+        """Speak queued words one after another whenever nobody is talking."""
+        while True:
+            await asyncio.sleep(0.05)
+            if not self._say_queue and self._should_recycle():
+                logger.info("[%s] one-agent: %d turns on this connection; starting a fresh server session",
+                            self.name, self._turns_on_connection)
+                self._turns_on_connection = 0
+                ws = self._ws
+                if ws is not None:
+                    await ws.close()
+                return
+            if not self._say_queue or not self._can_say():
+                continue
+            item = self._say_queue[0]
+            self._say_created.clear()
+            self._say_sent_at = time.monotonic()
+            await self.send("conversation.item.create", item={
+                "type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": f"[SAY {item['id']}] {item['text']}"}]})
+            await self.send("response.create")
+            try:
+                await asyncio.wait_for(self._say_created.wait(), 1.5)
+            except asyncio.TimeoutError:                # not taken (the server was finishing a turn): try again
+                continue
+            if self._say_queue and self._say_queue[0] is item:
+                self._say_queue.pop(0)
+            self.said.append((time.time(), item["text"]))
+            del self.said[:-50]
+            logger.info("[%s] one-agent say: %s", self.name, item["text"][:200])
+            end = time.monotonic() + 30 + len(item["text"]) * 0.12
+            while self.on_air is not None and time.monotonic() < end:
+                await asyncio.sleep(0.05)
+
     async def approval_requested(self, approval_id: str, what: str, why: str) -> None:
         """An approval prompt was posted in the linked thread: tell the voice model, and have it ask."""
         self.approvals[approval_id] = time.monotonic()
+        if self.cfg.one_agent:                       # Hermes waits; ask the user directly
+            self.say(f"I need your permission first: {speakable(str(what), 200)}. Say allow, allow for this "
+                     "session, or deny.", final=True)
+            return
         await self.add_note(
             f"{APPROVAL_PREFIX} {approval_id}: your work in the thread is waiting for the user's permission. "
             f"Request: {str(what)[:400]}. Reason: {str(why)[:300]}. Ask the user whether to allow it "
@@ -1257,6 +1499,8 @@ class RealtimeVoiceSession:
     async def approval_closed(self, approval_id: str, outcome: str) -> None:
         """The approval was answered another way (button, timeout): stop asking about it."""
         if self.approvals.pop(approval_id, None) is None:
+            return
+        if self.cfg.one_agent:
             return
         await self.add_note(f"[Approval closed] {approval_id}: {outcome}. Do not ask the user about it any more.",
                             speak=False)

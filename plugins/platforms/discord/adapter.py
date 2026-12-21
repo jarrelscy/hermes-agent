@@ -3558,14 +3558,15 @@ class DiscordAdapter(BasePlatformAdapter):
             if not fut.done():
                 fut.set_result(True)
 
-    async def voice_message_to_thread(self, source, text: str, media=None) -> "asyncio.Future":
+    async def voice_message_to_thread(self, source, text: str, media=None, display_text=None) -> "asyncio.Future":
         """Post a voice request in its linked text channel and handle it as a message from the speaker.
 
         The request goes through the normal message path (busy-session queueing, /stop, the chat's
         session and tools), exactly as if the speaker had typed it.  Returns a future that is done
-        when the thread has finished with it."""
+        when the thread has finished with it.  ``display_text`` is what the channel shows instead of
+        ``text`` (one-agent turns carry an audio span, which is no text to read)."""
         name = source.user_name or "voice"
-        echo = f"🎙️ **{name}:** {text}"
+        echo = f"🎙️ **{name}:** {display_text if display_text is not None else text}"
         echo = echo[:2000].replace("@everyone", "@\u200beveryone").replace("@here", "@\u200bhere")
         async def _echo():
             try:
@@ -3589,6 +3590,41 @@ class DiscordAdapter(BasePlatformAdapter):
         self._voice_turn_waiters.setdefault(self._text_batch_key(event), []).append(fut)
         await self.handle_message(event)
         return fut
+
+    # ── one-agent voice (``voice.realtime.mode: one_agent``) ──
+    def _one_agent_voice_session(self, guild_id: int):
+        session = (getattr(self, "_voice_realtime", None) or {}).get(guild_id)
+        cfg = getattr(session, "cfg", None)
+        return session if cfg is not None and getattr(cfg, "one_agent", False) else None
+
+    def voice_one_agent_guild_for_chat(self, chat_id) -> Optional[int]:
+        """The guild whose one-agent voice call is linked to this text channel, else None."""
+        for guild_id, text_ch in (getattr(self, "_voice_text_channels", None) or {}).items():
+            if str(text_ch) == str(chat_id) and self._one_agent_voice_session(guild_id) is not None:
+                return guild_id
+        return None
+
+    def voice_say(self, guild_id: int, text: str, final: bool = False) -> bool:
+        """Speak Hermes' words in the one-agent voice call (call on the event loop). ``final``: a reply;
+        otherwise a progress sentence (only with ``voice.realtime.say_progress``)."""
+        session = self._one_agent_voice_session(guild_id)
+        if session is None or (not final and not session.cfg.say_progress):
+            return False
+        session.say(text, final=final)
+        return True
+
+    async def _voice_one_agent_turn(self, guild_id: int, turn: dict) -> None:
+        runner = getattr(self, "gateway_runner", None)
+        handler = getattr(runner, "run_voice_one_agent_turn", None)
+        if handler is None:
+            self.voice_say(guild_id, "I can't take requests right now.", final=True)
+            return
+        await handler(self, guild_id, turn)
+
+    async def _voice_one_agent_stop(self, guild_id: int, speaker_id: int) -> bool:
+        runner = getattr(self, "gateway_runner", None)
+        handler = getattr(runner, "voice_one_agent_stop", None)
+        return bool(await handler(self, guild_id, speaker_id)) if handler is not None else False
 
     async def voice_stop_thread(self, source) -> None:
         """Send /stop to the thread, as the speaker typing it would."""
@@ -3635,6 +3671,9 @@ class DiscordAdapter(BasePlatformAdapter):
             on_activity=lambda: self._reset_voice_timeout(guild_id),
             ensure_playback=ensure_playback,
             answer_approval=self.voice_answer_approval,
+            on_user_turn=(lambda turn: self._voice_one_agent_turn(guild_id, turn)) if cfg.one_agent else None,
+            on_stop_request=(lambda: self._voice_one_agent_stop(guild_id, self._voice_task_speaker(guild_id)))
+            if cfg.one_agent else None,
             name=f"{self.name}:{guild_id}",
         )
         self._voice_realtime[guild_id] = session
@@ -3644,7 +3683,7 @@ class DiscordAdapter(BasePlatformAdapter):
         self._voice_receivers[guild_id] = receiver
         # UDP keepalive is not needed: the player sends a frame every 20 ms.
         await session.start()
-        logger.info("Realtime voice started (guild=%d, server=%s)", guild_id, cfg.url)
+        logger.info("Realtime voice started (guild=%d, server=%s, mode=%s)", guild_id, cfg.url, cfg.mode)
 
     async def leave_voice_channel(self, guild_id: int) -> None:
         """Disconnect from the voice channel in a guild."""

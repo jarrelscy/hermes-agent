@@ -58,7 +58,7 @@ class ScreenWatcher:
     def current(self, max_age_s: float = 30.0) -> Optional[Dict[str, Any]]:
         """The latest screenshot, if it is of the current foreground window and recent enough."""
         snap, info = self.latest, self.info
-        if not snap or time.time() - snap["at"] > max_age_s:
+        if not snap or time.time() - max(snap["at"], snap.get("checked_at") or 0) > max_age_s:
             return None
         if info and info.get("fg") and snap.get("fg") and info["fg"].get("windowId") != snap["fg"].get("windowId"):
             return None                                       # foreground changed and no image of it yet
@@ -135,6 +135,10 @@ class ScreenWatcher:
                 image = block
         if info:
             self.info = info
+            snap = self.latest
+            if (image is None and snap and not info.get("changed") and info.get("fg") and snap.get("fg")
+                    and info["fg"].get("windowId") == snap["fg"].get("windowId")):
+                snap["checked_at"] = time.time()            # still the same, unchanged window: the image is current
         if image is not None and info:
             from tools.mcp_tool import _fit_image_for_model
             mime = str(getattr(image, "mimeType", "") or "image/png")
