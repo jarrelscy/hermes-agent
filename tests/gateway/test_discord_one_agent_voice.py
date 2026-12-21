@@ -422,3 +422,11 @@ def test_server_session_is_recycled_after_many_turns_once_quiet():
         return n
 
     assert run(main()) == 0
+
+
+def test_voice_message_carries_the_local_time():
+    """A spoken "what time is it" took two model calls (one ran `date`); the time is now in the message."""
+    import gateway.run as gr
+    runner = gr.GatewayRunner.__new__(gr.GatewayRunner)
+    text = runner._voice_one_agent_message("<span>")
+    assert "[Time]" in text and "<span>" in text

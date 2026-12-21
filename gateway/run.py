@@ -13567,7 +13567,12 @@ if (fg && !fg.isMinimized) {
     )
 
     def _voice_one_agent_message(self, span: str, screen_text: str = "") -> str:
-        text = f"{self.VOICE_ONE_AGENT_HEADER}\n[Audio from the user] {span}"
+        try:
+            from hermes_time import now as _now
+            stamp = _now().strftime("%A %d %B %Y, %-I:%M %p %Z")
+        except Exception:
+            stamp = time.strftime("%A %d %B %Y, %-I:%M %p")
+        text = f"{self.VOICE_ONE_AGENT_HEADER}\n[Time] {stamp}\n[Audio from the user] {span}"
         return f"{text}\n\n{screen_text}" if screen_text else text
 
     async def run_voice_one_agent_turn(self, adapter, guild_id: int, turn: dict) -> None:
