@@ -480,3 +480,16 @@ def test_a_say_that_was_heard_is_not_retried():
         return session
     session = run(main())
     assert not session._say_queue
+
+
+def test_an_unconfirmed_say_is_retried_after_a_few_seconds():
+    """A13 was never spoken: the follow-up response did not end as "completed", so the say stayed unconfirmed."""
+    session, _, _ = one_agent_session(None)
+    item = {"id": "x", "text": "A13", "final": True, "at": time.monotonic(), "tries": 0}
+    session._say_verify = {"item": item, "heard": False, "sent": time.monotonic() - 5}
+    session._retry_unheard_say()
+    assert session._say_queue and session._say_queue[0]["text"] == "A13" and session._say_verify is None
+    fresh = {"item": dict(item), "heard": False, "sent": time.monotonic()}
+    session._say_queue.clear(); session._say_verify = fresh
+    session._retry_unheard_say()
+    assert not session._say_queue and session._say_verify is fresh   # too soon: wait

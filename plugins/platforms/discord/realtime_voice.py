@@ -1530,6 +1530,18 @@ class RealtimeVoiceSession:
         quiet = time.monotonic() - max(self.user_turn_started_at, self.inbound.last_arrival, self._say_sent_at)
         return quiet >= self.cfg.recycle_idle_s
 
+    def _retry_unheard_say(self, after_s: float = 4.0) -> None:
+        """A say with no speech a few seconds after it was sent (whatever the server did meanwhile) goes back."""
+        verify = self._say_verify
+        if verify is None or verify["heard"] or time.monotonic() - verify.get("sent", time.monotonic()) < after_s:
+            return
+        self._say_verify = None
+        item = verify["item"]
+        if item.get("tries", 0) < 3:
+            item["tries"] = item.get("tries", 0) + 1
+            self._say_queue.insert(0, item)
+            logger.info("[%s] one-agent say not heard after %.0f s; retrying: %s", self.name, after_s, item["text"][:80])
+
     def _can_say(self) -> bool:
         return (self.on_air is None and not self.user_speaking and self.audio_out.buffered_ms < 60
                 and time.monotonic() - self.user_turn_started_at > 0.5)
@@ -1546,6 +1558,8 @@ class RealtimeVoiceSession:
                 if ws is not None:
                     await ws.close()
                 return
+            if self.on_air is None and not self.user_speaking:
+                self._retry_unheard_say()
             if not self._say_queue or not self._can_say():
                 continue
             item = self._say_queue[0]
@@ -1563,7 +1577,7 @@ class RealtimeVoiceSession:
                 self._say_queue.pop(0)
             self.said.append((time.time(), item["text"]))
             del self.said[:-50]
-            self._say_verify = {"item": item, "heard": False}
+            self._say_verify = {"item": item, "heard": False, "sent": time.monotonic()}
             logger.info("[%s] one-agent say: %s", self.name, item["text"][:200])
             end = time.monotonic() + 30 + len(item["text"]) * 0.12
             while self.on_air is not None and time.monotonic() < end:
