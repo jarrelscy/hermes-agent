@@ -13395,7 +13395,8 @@ if (fg && !fg.isMinimized) {
                 _wait = int(_rt.get("screen_watch_wait_ms") or 6000)    # longer waits: fewer capture starts
             except Exception:
                 _wait = 6000
-            w = ScreenWatcher(srv["command"], srv.get("args") or [], srv.get("image_canvas"), wait_ms=_wait)
+            w = ScreenWatcher(srv["command"], srv.get("args") or [], srv.get("image_canvas"), wait_ms=_wait,
+                              change_detect=bool(rt.get("screen_watch_changes", False)))
             w.start()
             self._screen_watcher = w
             return w

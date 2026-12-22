@@ -64,3 +64,23 @@ def test_another_window_in_front_does_not_refresh_the_old_screenshot(monkeypatch
     w.latest["at"] -= 120
     asyncio.run(w._once(Session()))
     assert w.current() is None
+
+
+def test_without_change_detection_no_capture_runs_between_window_switches():
+    """Each change-detection capture made Windows flash a yellow border; by default only window switches capture."""
+    from gateway import screen_watcher as sw
+    w = ScreenWatcher("ssh", [], canvas=None)
+    assert w.change_detect is False
+    assert "waitForChange" not in w._code()
+    w2 = ScreenWatcher("ssh", [], canvas=None, change_detect=True)
+    assert "waitForChange" in w2._code()
+
+
+def test_unconfirmed_snapshot_expires_quickly_without_change_detection(monkeypatch):
+    w = ScreenWatcher("ssh", [], canvas=None)
+    import time as _t
+    w.latest = {"fg": {"windowId": 1}, "at": _t.time() - 12, "checked_at": None}
+    w.info = {"fg": {"windowId": 1}}
+    assert w.current() is None                       # 12 s old and unconfirmed: take a fresh one instead
+    w.latest["at"] = _t.time() - 3
+    assert w.current() is not None

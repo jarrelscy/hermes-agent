@@ -25,7 +25,7 @@ if (fg && !fg.isMinimized) {
   const app = (__w.apps[fg.appId] ??= await cua.getApp(fg.appId));
   win = await app.getWindow(fg.windowId);
   if (__w.last !== fg.windowId || FORCE) changed = true;
-  else changed = (await win.waitForChange({ since: 'lastCapture', timeoutMs: WAIT_MS })).changed;
+  else if (CHANGES) changed = (await win.waitForChange({ since: 'lastCapture', timeoutMs: WAIT_MS })).changed;
 }
 const all = await cua.listWindows();
 inspect(JSON.stringify({ fg: fg && { appId: fg.appId, app: fg.appName, title: fg.title, windowId: fg.windowId,
@@ -38,7 +38,10 @@ if (win && changed) { __w.last = fg.windowId; inspect(await win.getScreenshot())
 
 class ScreenWatcher:
     def __init__(self, command: str, args: List[str], canvas: Optional[int], wait_ms: int = 1500,
-                 min_interval_s: float = 0.5) -> None:
+                 min_interval_s: float = 0.5, change_detect: bool = False) -> None:
+        # change_detect: also watch the window's pixels between switches (waitForChange). Off by default: every such
+        # capture makes Windows flash a yellow border around the window, even with the border turned off.
+        self.change_detect = bool(change_detect)
         self.command, self.args, self.canvas = command, list(args), canvas
         self.wait_ms, self.min_interval_s = wait_ms, min_interval_s
         self.latest: Optional[Dict[str, Any]] = None       # {fg, windows, image_b64, mime, at}
@@ -55,8 +58,11 @@ class ScreenWatcher:
         if self._task:
             self._task.cancel()
 
-    def current(self, max_age_s: float = 30.0) -> Optional[Dict[str, Any]]:
-        """The latest screenshot, if it is of the current foreground window and recent enough."""
+    def current(self, max_age_s: Optional[float] = None) -> Optional[Dict[str, Any]]:
+        """The latest screenshot, if it is of the current foreground window and recent enough (10 s when nothing
+        confirms the window is unchanged, 30 s with change detection)."""
+        if max_age_s is None:
+            max_age_s = 30.0 if self.change_detect else 10.0
         snap, info = self.latest, self.info
         if not snap or time.time() - max(snap["at"], snap.get("checked_at") or 0) > max_age_s:
             return None
@@ -117,8 +123,15 @@ class ScreenWatcher:
         os.replace(tmp, path)                       # atomic: a reader never sees half a file
         return str(path), w, h
 
+    def _code(self) -> str:
+        code = WATCH_JS
+        if not self.change_detect:                      # no capture at all between window switches
+            code = "\n".join(line for line in code.split("\n") if "waitForChange" not in line)
+        return (code.replace("WAIT_MS", str(int(self.wait_ms))).replace("FORCE", "true" if self._force else "false")
+                .replace("CHANGES", "true" if self.change_detect else "false"))
+
     async def _once(self, session) -> None:
-        code = WATCH_JS.replace("WAIT_MS", str(int(self.wait_ms))).replace("FORCE", "true" if self._force else "false")
+        code = self._code()
         self._force = False
         res = await asyncio.wait_for(session.call_tool("cua_run_code", {"description": "Watch the screen", "code": code,
                                                                         "timeoutMs": self.wait_ms + 8000}), self.wait_ms / 1000 + 15)
