@@ -13675,22 +13675,31 @@ if (fg && !fg.isMinimized) {
     async def _voice_record_side_exchange(self, session_key: str, span: str, say: str) -> None:
         """A question answered by a quick reply (no steer): add it to the transcript once the running turn ends,
         as a user turn plus Hermes' spoken answer, so the agent sees it on its next turn."""
+        if not isinstance(getattr(self, "_voice_side_pending", None), dict):
+            self._voice_side_pending = {}
+        pending = self._voice_side_pending.setdefault(session_key, [])
+        pending.append((span, say))
+        if len(pending) > 1:
+            return                                 # the first one's waiter writes them all, in order
         agent = (getattr(self, "_running_agents", None) or {}).get(session_key)
         deadline = time.time() + 3600
         while time.time() < deadline and (getattr(self, "_running_agents", None) or {}).get(session_key) is agent \
                 and agent is not None:
             await asyncio.sleep(1.0)
+        items = self._voice_side_pending.pop(session_key, [])
         session_id = self.session_store.peek_session_id(session_key)
         if not session_id:
             return
         note = ("[Voice message, heard while you were busy with the task before; it was already answered aloud by "
                 "your quick reply below. No action needed.]")
-        now = time.time()
-        await asyncio.to_thread(self.session_store.append_to_transcript, session_id,
-                                {"role": "user", "content": f"{note}\n[Audio from the user] {span}", "timestamp": now})
-        await asyncio.to_thread(self.session_store.append_to_transcript, session_id,
-                                {"role": "assistant", "content": say, "timestamp": now + 0.001})
-        logger.info("Voice quick reply: side exchange recorded in session %s", session_id)
+        for span_i, say_i in items:
+            now = time.time()
+            await asyncio.to_thread(self.session_store.append_to_transcript, session_id,
+                                    {"role": "user", "content": f"{note}\n[Audio from the user] {span_i}",
+                                     "timestamp": now})
+            await asyncio.to_thread(self.session_store.append_to_transcript, session_id,
+                                    {"role": "assistant", "content": say_i, "timestamp": now + 0.001})
+        logger.info("Voice quick reply: %d side exchange(s) recorded in session %s", len(items), session_id)
 
     async def _voice_busy_quick_reply(self, adapter, guild_id: int, turn: dict, source) -> None:
         from agent.live_task_state import snapshot
@@ -13747,7 +13756,8 @@ if (fg && !fg.isMinimized) {
             await self.voice_one_agent_stop(adapter, guild_id, int(turn.get("speaker_id") or 0))
         elif action == "steer":
             text = self._voice_one_agent_message(span)
-            note = f"[Already said to the user by your quick reply: \"{say}\"]"
+            note = (f"[Your quick reply already said this to the user: \"{say}\". Do not say it again; "
+                    "just make the change and carry on.]")
             if reply.get("steer_text"):
                 note += f"\n[The change, as the user asked: {reply['steer_text']}]"
             secs = turn.get("seconds")

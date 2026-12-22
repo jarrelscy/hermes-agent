@@ -285,3 +285,25 @@ def test_before_any_step_the_request_words_and_no_step_yet_count_as_facts():
     r2 = {"say": "Nothing has run yet, I'm still planning the first step.", "action": "none", "steer_text": ""}
     del snap["request_hint"]
     assert vqr.reply_problem(r2, snap, "what are you doing right now") is None
+
+
+def test_side_exchanges_are_written_after_the_turn_in_the_order_heard():
+    import gateway.run as gr
+    runner = gr.GatewayRunner.__new__(gr.GatewayRunner)
+    written = []
+    runner.session_store = SimpleNamespace(peek_session_id=lambda k: "sid",
+                                           append_to_transcript=lambda sid, m: written.append((sid, m["role"],
+                                                                                                m["content"])))
+    agent = object()
+    runner._running_agents = {KEY: agent}
+
+    async def main():
+        a = asyncio.ensure_future(runner._voice_record_side_exchange(KEY, "S1", "first"))
+        await asyncio.sleep(0.05)
+        await runner._voice_record_side_exchange(KEY, "S2", "second")
+        assert written == []                       # still running: nothing written yet
+        runner._running_agents.pop(KEY)
+        await asyncio.wait_for(a, 5)
+    asyncio.run(main())
+    assert [w[1] for w in written] == ["user", "assistant", "user", "assistant"]
+    assert "S1" in written[0][2] and written[1][2] == "first" and "S2" in written[2][2] and written[3][2] == "second"
