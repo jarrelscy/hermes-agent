@@ -598,6 +598,13 @@ def run_conversation(
     effective_task_id = _ctx.effective_task_id
     turn_id = _ctx.turn_id
     current_turn_user_idx = _ctx.current_turn_user_idx
+    try:  # what this turn is doing, for quick replies while busy (agent/live_task_state.py)
+        from agent.live_task_state import note_turn_start as _note_turn_start
+        from agent.live_task_state import request_span as _req_span
+        _note_turn_start(agent, messages, original_user_message if _req_span(str(original_user_message or ""))
+                         else (persist_user_message or original_user_message), current_turn_user_idx)
+    except Exception:
+        pass
     _should_review_memory = _ctx.should_review_memory
     _plugin_user_context = _ctx.plugin_user_context
     _ext_prefetch_cache = _ctx.ext_prefetch_cache

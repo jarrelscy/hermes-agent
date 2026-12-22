@@ -304,6 +304,7 @@ def _runner(ctx=None, running=()):
         return ctx
     runner._voice_screen_context = fake_ctx
     runner._voice_screen_server = lambda: None
+    runner._voice_busy_replies_enabled = lambda: False   # the old ack + steer (quick replies: test_voice_busy_quick_reply)
     return runner, Adapter(), sent, stopped, said
 
 

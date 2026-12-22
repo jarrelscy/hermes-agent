@@ -13576,12 +13576,16 @@ if (fg && !fg.isMinimized) {
         "answer it; a change: say what you will do differently), then carry on."
     )
 
-    def _voice_one_agent_message(self, span: str, screen_text: str = "") -> str:
+    @staticmethod
+    def _voice_now_stamp() -> str:
         try:
             from hermes_time import now as _now
-            stamp = _now().strftime("%A %d %B %Y, %-I:%M %p %Z")
+            return _now().strftime("%A %d %B %Y, %-I:%M %p %Z")
         except Exception:
-            stamp = time.strftime("%A %d %B %Y, %-I:%M %p")
+            return time.strftime("%A %d %B %Y, %-I:%M %p")
+
+    def _voice_one_agent_message(self, span: str, screen_text: str = "") -> str:
+        stamp = self._voice_now_stamp()
         text = f"{self.VOICE_ONE_AGENT_HEADER}\n[Time] {stamp}\n[Audio from the user] {span}"
         return f"{text}\n\n{screen_text}" if screen_text else text
 
@@ -13607,6 +13611,10 @@ if (fg && !fg.isMinimized) {
                 screen_ctx = await self._voice_screen_context()
             except Exception:
                 logger.warning("voice screen context failed", exc_info=True)
+        if busy and self._voice_busy_replies_enabled():
+            # Answer now from the live task state; steer / stop / just record, as the quick reply decides.
+            await self._voice_busy_quick_reply(adapter, guild_id, turn, source)
+            return
         if busy:
             # Heard at once: the steered message is only read after the running PC step finishes (up to ~8 s).
             try:
@@ -13629,6 +13637,123 @@ if (fg && !fg.isMinimized) {
                     turn.get("n"), source.chat_id, len(str(turn.get("span") or "")), secs,
                     "attached" if media else ("note" if screen_text else ("skipped (busy: steered)" if busy else "none")),
                     time.time() - t0)
+
+    # ── quick replies while busy (voice.realtime.busy_replies) ──
+    def _voice_busy_replies_enabled(self) -> bool:
+        try:
+            sub = ((_load_gateway_config().get("voice") or {}).get("realtime") or {})
+            v = sub.get("busy_replies", True)
+            return v if isinstance(v, bool) else str(v).strip().lower() in ("1", "true", "yes", "on")
+        except Exception:
+            return True
+
+    async def _voice_quick_reply_call(self, messages: list, agent=None, source=None) -> str:
+        """One direct call to the session's model (the running agent's own endpoint): thinking off, no tools."""
+        import httpx
+        from gateway.voice_quick_reply import MAX_TOKENS
+        model = getattr(agent, "model", None)
+        base_url = getattr(agent, "base_url", None)
+        api_key = getattr(agent, "api_key", None)
+        if not (model and base_url):
+            model, rt = self._resolve_session_agent_runtime(source=source, user_config=_load_gateway_config())
+            base_url, api_key = rt.get("base_url"), rt.get("api_key")
+        body = {"model": model, "messages": messages, "max_tokens": MAX_TOKENS, "temperature": 0.2,
+                "chat_template_kwargs": {"thinking": False}}
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        async with httpx.AsyncClient(timeout=httpx.Timeout(8.0, connect=2.0)) as client:
+            r = await client.post(str(base_url).rstrip("/") + "/chat/completions", json=body, headers=headers)
+            r.raise_for_status()
+            data = r.json()
+        return str(((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+
+    async def _voice_record_side_exchange(self, session_key: str, span: str, say: str) -> None:
+        """A question answered by a quick reply (no steer): add it to the transcript once the running turn ends,
+        as a user turn plus Hermes' spoken answer, so the agent sees it on its next turn."""
+        agent = (getattr(self, "_running_agents", None) or {}).get(session_key)
+        deadline = time.time() + 3600
+        while time.time() < deadline and (getattr(self, "_running_agents", None) or {}).get(session_key) is agent \
+                and agent is not None:
+            await asyncio.sleep(1.0)
+        session_id = self.session_store.peek_session_id(session_key)
+        if not session_id:
+            return
+        note = ("[Voice message, heard while you were busy with the task before; it was already answered aloud by "
+                "your quick reply below. No action needed.]")
+        now = time.time()
+        await asyncio.to_thread(self.session_store.append_to_transcript, session_id,
+                                {"role": "user", "content": f"{note}\n[Audio from the user] {span}", "timestamp": now})
+        await asyncio.to_thread(self.session_store.append_to_transcript, session_id,
+                                {"role": "assistant", "content": say, "timestamp": now + 0.001})
+        logger.info("Voice quick reply: side exchange recorded in session %s", session_id)
+
+    async def _voice_busy_quick_reply(self, adapter, guild_id: int, turn: dict, source) -> None:
+        from agent.live_task_state import snapshot
+        from gateway import voice_quick_reply as vqr
+        t0 = time.time()
+        session_key = self._session_key_for_source(source)
+        agent = (getattr(self, "_running_agents", None) or {}).get(session_key)
+        span, hint = str(turn.get("span") or ""), str(turn.get("hint") or "")
+        try:
+            snap = await asyncio.to_thread(snapshot, agent)
+        except Exception:
+            logger.warning("voice quick reply: task snapshot failed", exc_info=True)
+            snap = {"known": False}
+        reply, cand, why, tries = None, None, "", 0
+        for stricter in (False, True):
+            tries += 1
+            try:
+                raw = await self._voice_quick_reply_call(vqr.build_messages(snap, span, self._voice_now_stamp(),
+                                                                            stricter=stricter),
+                                                         agent=agent, source=source)
+            except Exception as exc:
+                cand = None
+                why = f"model call failed: {type(exc).__name__}: {exc}"[:200]
+                logger.warning("Voice quick reply turn %s: %s", turn.get("n"), why)
+                continue
+            cand = vqr.parse_reply(raw)
+            why = vqr.reply_problem(cand, snap, hint) or ""
+            if not why:
+                reply = cand
+                break
+            logger.info("Voice quick reply turn %s rejected (%s): %r", turn.get("n"), why, (raw or "")[:200])
+            if cand and cand.get("action") in ("steer", "stop"):
+                break                            # only an empty say; keep its action, speak facts instead
+        if reply is None:
+            # Model gave nothing usable: speak facts from the task state. Keep a steer/stop it chose; when the call
+            # failed outright the intent is unknown, so the message still goes to the task (nothing is lost).
+            action = cand["action"] if cand and cand.get("action") in ("steer", "stop") else (
+                "none" if cand else "steer")
+            reply = {"say": vqr.fallback_say(snap), "action": action, "steer_text": (cand or {}).get("steer_text", "")}
+            if action == "stop":
+                reply["say"] = "Okay, stopping."
+            logger.info("Voice quick reply turn %s: fallback (%s)", turn.get("n"), why)
+        say, action = reply["say"], reply["action"]
+        try:
+            adapter.voice_say(guild_id, say, final=True)
+        except Exception:
+            logger.debug("voice quick reply say failed", exc_info=True)
+        logger.info("Voice quick reply turn %s (%s, %d call(s), %.2fs): %s | steer_text=%r | task: %s",
+                    turn.get("n"), action, tries, time.time() - t0, say[:200], reply.get("steer_text", "")[:120],
+                    "; ".join(f"running {r['name']} {r['for_s']}s" for r in snap.get("running") or [])
+                    or f"{len(snap.get('steps') or [])} steps, no tool running")
+        if action == "stop":
+            await self.voice_one_agent_stop(adapter, guild_id, int(turn.get("speaker_id") or 0))
+        elif action == "steer":
+            text = self._voice_one_agent_message(span)
+            note = f"[Already said to the user by your quick reply: \"{say}\"]"
+            if reply.get("steer_text"):
+                note += f"\n[The change, as the user asked: {reply['steer_text']}]"
+            secs = turn.get("seconds")
+            await adapter.voice_message_to_thread(source, f"{text}\n\n{note}",
+                                                  display_text=f"(voice message{f', {secs} s' if secs else ''})")
+        else:
+            task = asyncio.ensure_future(self._voice_record_side_exchange(session_key, span, say))
+            bg = getattr(self, "_background_tasks", None)
+            if isinstance(bg, set):
+                bg.add(task)
+                task.add_done_callback(bg.discard)
 
     async def voice_one_agent_stop(self, adapter, guild_id: int, speaker_id: int) -> bool:
         """A spoken "stop" (one-agent mode): /stop the linked thread if it is working. False when idle."""

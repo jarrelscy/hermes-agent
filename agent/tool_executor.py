@@ -31,6 +31,7 @@ from agent.display import (
     _detect_tool_failure,
 )
 from agent.tool_guardrails import ToolGuardrailDecision
+from agent import live_task_state as _live
 from agent.tool_dispatch_helpers import (
     _is_destructive_command,
     _is_multimodal_tool_result,
@@ -593,6 +594,7 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
         # ContextVars are propagated by propagate_context_to_thread() at the
         # submit site below (GHSA-qg5c-hvr5-hjgr, #13617).
         start = time.time()
+        _live.note_tool_start(agent, messages, getattr(tool_call, "id", None), function_name, function_args)
         try:
             try:
                 result = agent._invoke_tool(
@@ -930,6 +932,8 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
 
         agent._current_tool = None
         agent._touch_activity(f"tool completed: {name} ({tool_duration:.1f}s)")
+        _live.note_tool_end(agent, getattr(tc, "id", None), name, args, function_result, tool_duration,
+                            error=(r is None) or bool(r[4]))
 
         if not blocked and agent.tool_complete_callback:
             try:
@@ -1137,6 +1141,7 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
         if not _execution_blocked:
             agent._current_tool = function_name
             agent._touch_activity(f"executing tool: {function_name}")
+            _live.note_tool_start(agent, messages, getattr(tool_call, "id", None), function_name, function_args)
 
         # Set activity callback for long-running tool execution (terminal
         # commands, etc.) so the gateway's inactivity monitor doesn't kill
@@ -1610,6 +1615,9 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
 
         agent._current_tool = None
         agent._touch_activity(f"tool completed: {function_name} ({tool_duration:.1f}s)")
+        if not _execution_blocked:
+            _live.note_tool_end(agent, getattr(tool_call, "id", None), function_name, function_args, function_result,
+                                tool_duration, error=_is_error_result)
 
         if agent.verbose_logging:
             logging.debug(f"Tool {function_name} completed in {tool_duration:.2f}s")
