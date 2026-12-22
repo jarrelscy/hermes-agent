@@ -13611,6 +13611,10 @@ if (fg && !fg.isMinimized) {
                 screen_ctx = await self._voice_screen_context()
             except Exception:
                 logger.warning("voice screen context failed", exc_info=True)
+        if not busy:   # the request's own words (CTC hint), only for checking quick replies name real facts
+            if not isinstance(getattr(self, "_voice_request_hints", None), dict):
+                self._voice_request_hints = {}
+            self._voice_request_hints[self._session_key_for_source(source)] = str(turn.get("hint") or "")
         if busy and self._voice_busy_replies_enabled():
             # Answer now from the live task state; steer / stop / just record, as the quick reply decides.
             await self._voice_busy_quick_reply(adapter, guild_id, turn, source)
@@ -13700,6 +13704,7 @@ if (fg && !fg.isMinimized) {
         except Exception:
             logger.warning("voice quick reply: task snapshot failed", exc_info=True)
             snap = {"known": False}
+        snap["request_hint"] = (getattr(self, "_voice_request_hints", None) or {}).get(session_key, "")
         reply, cand, why, tries = None, None, "", 0
         for stricter in (False, True):
             tries += 1

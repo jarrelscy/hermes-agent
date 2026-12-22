@@ -17,9 +17,11 @@ from typing import Any, Dict, List, Optional
 MAX_STEPS = 8                   # finished tool calls kept per turn
 ARGS_CHARS = 120
 RESULT_CHARS = 200
-_ARG_KEYS = ("url", "command", "target", "query", "action", "path", "file_path", "name", "text", "keys", "x",
+_ARG_KEYS = ("description", "url", "command", "target", "query", "action", "path", "file_path", "name", "text", "keys", "x",
              "y", "selector", "element", "goal", "task", "prompt", "skill", "content")
 _SPAN_RE = re.compile(r"\[Audio from the user\]\s*(\S.*?)(?:\n\n|\Z)", re.S)
+_UNTRUSTED_RE = re.compile(r"^\s*<untrusted_tool_result[^>]*>.*?\n\n|</untrusted_tool_result>\s*$", re.S)
+_MEDIA_RE = re.compile(r"MEDIA:\S+")
 _LOCK = threading.Lock()
 
 
@@ -51,6 +53,7 @@ def summarize_result(result: Any, n: int = RESULT_CHARS) -> str:
     if isinstance(result, list):           # multimodal blocks
         result = " ".join(str(b.get("text") or "") if isinstance(b, dict) else "" for b in result) or "(image)"
     s = str(result if result is not None else "")
+    s = _UNTRUSTED_RE.sub("", s).strip()
     if s.lstrip().startswith("{"):
         try:                                # tool JSON: prefer its error / output / result field
             d = json.loads(s)
@@ -61,6 +64,7 @@ def summarize_result(result: Any, n: int = RESULT_CHARS) -> str:
                         break
         except Exception:
             pass
+    s = _MEDIA_RE.sub("[screenshot]", s)
     return _clip(s, n)
 
 

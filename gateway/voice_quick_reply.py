@@ -67,6 +67,10 @@ _STOP_WORDS = {"https", "http", "www", "com", "true", "false", "none", "null", "
                "output", "result", "success", "error", "session", "prompt"}
 
 
+_HINT_STOP = {"what", "when", "where", "please", "could", "would", "tell", "open", "make", "change", "about", "there",
+              "then", "them", "they", "have", "some", "just", "like", "want", "need", "also", "into", "onto"}
+
+
 def build_messages(snap: Dict[str, Any], span: str, now_text: str, stricter: bool = False) -> List[Dict[str, str]]:
     """System prompt (static: cached) + one user message: history, time, task state, then the new audio last."""
     parts = []
@@ -114,10 +118,18 @@ def _fact_words(snap: Dict[str, Any]) -> set:
         for w in re.findall(r"[a-z][a-z0-9]{5,}", str(t.get("result") or "").lower()):
             if w not in _STOP_WORDS:
                 words.add(w)
+    for w in re.findall(r"[a-z][a-z0-9]{3,}", str(snap.get("request_hint") or "").lower()):
+        if w not in _STOP_WORDS and w not in _HINT_STOP:
+            words.add(w)
     for w in re.findall(r"[a-z][a-z0-9]{5,}", str(snap.get("latest_text") or "").lower()):
         if w not in _STOP_WORDS:
             words.add(w)
     return words
+
+
+_NOT_STARTED_RE = re.compile(
+    r"\b(?:nothing|no (?:step|tool)s?|not)\b[^.]*\b(?:yet|started)\b|\b(?:deciding|planning|working out|thinking about)\b"
+    r"[^.]*\b(?:next|first) step\b", re.I)
 
 
 def has_fact(say: str, snap: Dict[str, Any]) -> bool:
@@ -125,6 +137,8 @@ def has_fact(say: str, snap: Dict[str, Any]) -> bool:
     low = (say or "").lower()
     if snap.get("known") and _TIME_RE.search(low):
         return True
+    if snap.get("known") and not snap.get("steps") and not snap.get("running") and _NOT_STARTED_RE.search(low):
+        return True                         # "nothing has run yet": true, and all there is to say
     toks = set(re.findall(r"[a-z][a-z0-9_]{3,}", low))
     facts = _fact_words(snap)
     return bool(toks & facts) or any(f in low for f in facts if "." in f or "_" in f)
